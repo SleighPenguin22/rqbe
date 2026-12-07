@@ -10,7 +10,7 @@ static LOCK_STDOUT: Mutex<()> = Mutex::new(());
 
 fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn Error + Send>> {
     let s = read_to_string(path).expect("could not read file");
-    let p = librqbe::parse::Parser::new(&s, target);
+    let p = librqbe::parse::Parser::new(&s, Arc::clone(&target));
     let mut module = match p.parse_module() {
         Ok(it) => it,
         Err(err @ librqbe::parse::ParseError::UnexpectedToken(t)) => {
@@ -44,7 +44,30 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
     println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
     // drop(locked);
 
+    let mut errs = vec![];
+    let check = librqbe::typecheck::TypeCheck::new(&module, phi_inserter.cfg(), target.as_ref())
+        .check_module(&mut errs);
+    if let Err(efirst) = check {
+        let efirst = efirst.clone();
+        if errs.len() > 1 {
+            for e in errs {
+                error!("{e}");
+            }
+        }
+        return Err(Box::new(efirst));
+    }
+
+    let checked = librqbe::il::preprocessed::Module::buid_module(module, phi_inserter.cfg);
+
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum QBEDriverError {
+    #[error("type error:\n{0}")]
+    TypeCheckError(#[from] librqbe::typecheck::TypeCheckError),
+    #[error("missing input files")]
+    MissingInputFiles,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -65,11 +88,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     //         }
     //     }
     // });
+    if args.is_empty() {
+        return Err(Box::new(QBEDriverError::MissingInputFiles));
+    }
     for path in &args {
         match thread_work(path, Arc::clone(&t)) {
             Ok(it) => it,
             Err(err) => {
-                error!("error: {err}");
+                error!("{err}");
                 return Err(err);
             }
         };

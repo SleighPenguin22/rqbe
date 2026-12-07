@@ -10,6 +10,7 @@ pub mod ssaify;
 pub mod target;
 pub mod typecheck;
 mod util;
+pub(crate) mod visit;
 use keyvec::internkey;
 
 pub mod intern {
@@ -48,3 +49,5 @@ pub mod intern {
         STRINTERN.write().expect("strinterner.write fail")
     }
 }
+
+mod codegen;

@@ -1,7 +1,7 @@
 use crate::il::{
     ILABITyp, ILBlockData, ILBlockItem, ILCall, ILDataDefinition, ILDataLayoutKind, ILFunctionData,
-    ILGlobal, ILGlobalSymbol, ILInstruction, ILModule, ILModuleContext, ILOperand, ILPhiNode,
-    ILTemp, ILTerminator, SSATemporary, UnOp,
+    ILInstruction, ILModule, ILModuleContext, ILOperand, ILPhiNode, ILTemp, ILTerminator,
+    SSATemporary, UnOp,
 };
 use crate::il::{ILDataLayout, ILType};
 use crate::{StringKey, il};
@@ -33,7 +33,11 @@ fn join_display_block_items(items: &[ILBlockItem], ctx: &ILModuleContext) -> Str
                 typ.display_module_item(ctx),
                 ilval_instr.display_module_item(ctx)
             ),
-            ILBlockItem::Store(typ, ilvalue, addr) => format!(
+            ILBlockItem::Store {
+                as_type: typ,
+                value: ilvalue,
+                address: addr,
+            } => format!(
                 "store{} {}, {}",
                 typ.display_module_item(ctx),
                 ilvalue.display_module_item(ctx),
@@ -110,17 +114,6 @@ impl DisplayModuleItem for ILCall {
                 format!("call ${}({args})", fname)
             }
         }
-    }
-}
-impl DisplayModuleItem for ILGlobal {
-    fn display_module_item(&self, ctx: &ILModuleContext) -> String {
-        let data = ctx.get_global(*self);
-        let name = crate::intern::unintern_boxstr(data.name);
-        format!(
-            "${name} : {} = {:?}\n",
-            data.layout.display_module_item(ctx),
-            data.items
-        )
     }
 }
 impl DisplayModuleItem for ILDataDefinition {
@@ -223,7 +216,7 @@ impl DisplayModuleItem for ILTerminator {
             ILTerminator::Jmp(ilblock) => {
                 format!("jmp {}", ilblock.unintern())
             }
-            ILTerminator::BranchIf(ilvalue, ilblock, ilblock1) => {
+            ILTerminator::Jnz(ilvalue, ilblock, ilblock1) => {
                 let v = ilvalue.display_module_item(ctx);
                 let bt = ilblock.unintern();
                 let bf = ilblock1.unintern();
@@ -320,20 +313,6 @@ impl DisplayModuleItem for il::ILLinkage {
     }
 }
 
-impl DisplayModuleItem for ILGlobalSymbol {
-    fn display_module_item(&self, ctx: &ILModuleContext) -> String {
-        let data = ctx.get_symbol(*self);
-        match data {
-            crate::il::ILGlobalSymbolData::Func(string_id) => {
-                let funcname = ctx.get_function(*string_id).name;
-                format!("${}", funcname.unintern())
-            }
-            crate::il::ILGlobalSymbolData::Global(string_id) => {
-                format!("${}", string_id.unintern())
-            }
-        }
-    }
-}
 impl DisplayModuleItem for ILPhiNode {
     fn display_module_item(&self, ctx: &ILModuleContext) -> String {
         format!(
