@@ -309,8 +309,7 @@ impl<'m> ILFunctionBuilder<'m> {
         not_taken: ILBlockIdentifier,
     ) {
         self.modify_active_block_with(|block| {
-            block.terminator =
-                ILTerminator::BranchIf(ILOperand::Temp(condition), taken.1, not_taken.1);
+            block.terminator = ILTerminator::Jnz(ILOperand::Temp(condition), taken.1, not_taken.1);
         });
     }
 
@@ -583,12 +582,13 @@ impl<'a, 'thisbuilder> ILInstructionBuilder<'a, 'thisbuilder, MissingValue> {
 /// use librqbe::il::builder::*;
 /// let mut module_builder = librqbe::il::builder::ILModuleBuilder::start();
 /// let ti8 = librqbe::il::ILType::I8;
+/// let abiti8 = librqbe::il::ILAbiTyp::nonsigned(ti8);
 /// let builder = &mut module_builder;
 ///
 /// use librqbe::builder_dsl;
 /// use librqbe::intern;
 /// builder_dsl!(func builder;
-///     function foo(ti8) -> ti8 {
+///     function foo(abiti8 ) -> abiti8 {
 ///         @start
 ///         |start_foo_temp| foo =ti8 (3);
 ///         ! (jmpz foo, @bt, @bf)

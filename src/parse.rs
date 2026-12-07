@@ -710,7 +710,7 @@ macro_rules! tokenchar_kind {
 }
 
 impl Parser {
-    pub fn new(source: &str, target: Arc<CompilationTarget>) -> Self {
+    pub fn new(source: &str, target: Arc<CompilationTarget>) -> Parser {
         let mut t = Tokenize::new(source);
         let mut tokens = vec![];
         while let Some(tok) = t.next_token() {
@@ -796,7 +796,7 @@ impl Parser {
         Ok(id)
     }
 
-    pub fn parse_datadef(&mut self) -> Result<il::ILGlobal, ParseError> {
+    pub fn parse_datadef(&mut self) -> Result<StringKey, ParseError> {
         let restore = self.idx;
         let linkage = exp_tok!(self, export)
             .map(|_| ILLinkage::Export)
@@ -833,7 +833,9 @@ impl Parser {
             .unwrap_or(ILLinkage::Internal);
 
         exp_tok!(self, function)?;
-        let returns = self.parse_abitype(restore).unwrap_or(ILType::Zero);
+        let returns = self
+            .parse_abitype(restore)
+            .unwrap_or(ILABITyp::nonsigned(ILType::Zero));
         tok_seq!(self;rst restore;
             TokenKind::Dollar,
             TokenKind::Ident(name),
@@ -865,13 +867,14 @@ impl Parser {
         }
         (exp_tok!(self, '}'))?;
 
-        let data = ILFunctionData {
+        let mut data = ILFunctionData {
             linkage,
             signature,
             name,
             blocks,
             entry_idx: 0,
         };
+        data.convert_fallthrough_to_jumps().unwrap();
         let data = self.tables.functions.push(data);
         Ok(data)
     }
@@ -964,7 +967,11 @@ impl Parser {
         let start = self.idx;
 
         if let Ok((temp, typ, address)) = self.parse_block_item_store() {
-            return Ok(il::ILBlockItem::Store(typ, temp, address));
+            return Ok(il::ILBlockItem::Store {
+                as_type: typ,
+                value: temp,
+                address,
+            });
         } else {
             trace!("not a store");
             self.idx = start;
@@ -1115,7 +1122,7 @@ impl Parser {
                     TokenKind::At,
                     TokenKind::Ident(bfalse),
                 );
-                Ok(il::ILTerminator::BranchIf(val, btrue, bfalse))
+                Ok(il::ILTerminator::Jnz(val, btrue, bfalse))
             }
             TokenKind::Hlt => {
                 self.idx += 1;
@@ -1140,9 +1147,9 @@ impl Parser {
         Ok(typ)
     }
 
-    fn parse_abitype(&mut self, restore: usize) -> Result<il::ILType, ParseError> {
+    fn parse_abitype(&mut self, restore: usize) -> Result<il::ILABITyp, ParseError> {
         if let Ok(kw) = exp_tok!(self, idstr) {
-            let typ = match kw.as_ref() {
+            let base = match kw.as_ref() {
                 "w" | "I32" => self.target.type_word(),
                 "l" | "I64" => self.target.type_long(),
                 "s" | "F32" => self.target.type_single(),
@@ -1155,11 +1162,18 @@ impl Parser {
                     return Err(ParseError::UnknownKeyWord(kw));
                 }
             };
-            Ok(typ)
+            let sign = if kw.starts_with("s") {
+                Some(true)
+            } else if kw.starts_with("u") {
+                Some(false)
+            } else {
+                None
+            };
+            Ok(ILABITyp { base, sign })
         } else {
             let typname = self.parse_itype()?;
             let typ = il::ILType::Aggregate(typname);
-            Ok(typ)
+            Ok(ILABITyp::nonsigned(typ))
         }
     }
 

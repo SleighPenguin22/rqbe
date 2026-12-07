@@ -256,7 +256,7 @@ impl ILBlockData {
 pub enum ILTerminator {
     Halt,
     Jmp(StringKey),
-    BranchIf(ILOperand, StringKey, StringKey),
+    Jnz(ILOperand, StringKey, StringKey),
     Return,
     ReturnVal(ILOperand),
     #[default]
@@ -694,17 +694,12 @@ pub mod preprocessed {
     internkey!(VirtualRegister u32);
     static CURRENT_VREG: AtomicU32 = AtomicU32::new(0);
     /// generate a fresh virtual register
-    fn fresh_reg() -> VirtualRegister {
+    fn fresh_virtual_reg() -> VirtualRegister {
         let cur = CURRENT_VREG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         VirtualRegister(cur)
     }
-    /// get the last-used visrtual register
-    fn last_reg() -> VirtualRegister {
-        let cur = CURRENT_VREG.load(std::sync::atomic::Ordering::Relaxed);
-        VirtualRegister(cur)
-    }
     impl Module {
-        pub fn from_checked_module(module: super::ILModule, cfg: ControlFlowGraph) -> Self {
+        pub fn buid_module(module: super::ILModule, cfg: ControlFlowGraph) -> Self {
             let s = Self {
                 functions: KeyVec::new(),
                 globals: KeyVec::new(),
@@ -740,7 +735,7 @@ pub mod preprocessed {
                 .iter()
                 .zip(fdata.signature.param_temporaries.iter())
             {
-                let fresh = fresh_reg();
+                let fresh = fresh_virtual_reg();
                 let unique = p.as_unique(f).unwrap();
                 regmap.insert(unique, fresh);
                 params.push((*t, fresh));
@@ -755,13 +750,16 @@ pub mod preprocessed {
                 let checked_block = self.build_block(f, block_data, regmap);
                 checked_blocks.push(checked_block);
             }
-            let mut new_fdata = FunctionData {
+            let new_fdata = FunctionData {
                 linkage: fdata.linkage,
                 params,
                 name: fdata.name,
                 blocks: checked_blocks,
                 entry_idx: fdata.entry_idx,
             };
+            // we insert the function in the order that they appear in the source
+            // [`ILModule`] so the same keys can be used
+            let _ = self.functions.push(new_fdata);
         }
 
         fn build_block(
@@ -779,7 +777,10 @@ pub mod preprocessed {
             let terminator = match b.terminator {
                 super::ILTerminator::Halt => Terminator::Hlt,
                 super::ILTerminator::Jmp(string_key) => Terminator::Jmp(f, string_key),
-                super::ILTerminator::BranchIf(iloperand, string_key, string_key1) => todo!(),
+                super::ILTerminator::Jnz(cond, taken, not_taken) => {
+                    let cond = self.build_operand(f, cond, regmap);
+                    Terminator::Jnz(cond, taken, not_taken)
+                }
                 super::ILTerminator::Return => Terminator::Ret,
                 super::ILTerminator::ReturnVal(op) => {
                     let op = self.build_operand(f, op, regmap);
@@ -803,7 +804,7 @@ pub mod preprocessed {
         ) -> Vec<PhiNode> {
             let mut phis = vec![];
             for p in &b.phis {
-                let vreg = fresh_reg();
+                let vreg = fresh_virtual_reg();
                 let incoming = p
                     .incoming
                     .iter()
@@ -853,7 +854,7 @@ pub mod preprocessed {
                         .collect(),
                 },
                 super::ILBlockItem::AssignInstr(iltemp, _iltype, ilinstruction) => {
-                    let fresh = fresh_reg();
+                    let fresh = fresh_virtual_reg();
                     let assignee = iltemp.as_unique(f).unwrap();
                     regmap.insert(assignee, fresh);
                     BlockItem::Assign {
@@ -990,6 +991,7 @@ pub mod preprocessed {
         Hlt,
         Ret,
         RetVal(Operand),
+        Jnz(Operand, StringKey, StringKey),
     }
 
     #[derive(PartialEq, Eq, Hash, Debug, Clone)]
