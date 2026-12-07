@@ -5,7 +5,7 @@ pub struct CompilationTarget {
 }
 use thiserror::Error;
 
-use crate::il;
+use crate::il::{self, ILModule, ILType};
 
 // target_lexicon::triple does not implement Copy because there might be
 // a CustomVendor which holds a String,
@@ -87,7 +87,7 @@ impl CompilationTarget {
         Ok(compilation_target)
     }
 
-    pub fn check_target_minimum_32_bits(&self) -> Result<(), InvalidTargetError> {
+    fn check_target_minimum_32_bits(&self) -> Result<(), InvalidTargetError> {
         match self.pointer_width() {
             target_lexicon::PointerWidth::U16 => Err(InvalidTargetError::UnsupportedPointerWidth(
                 self.pointer_width(),
@@ -100,8 +100,17 @@ impl CompilationTarget {
     pub fn pointer_width(&self) -> target_lexicon::PointerWidth {
         self.triple.pointer_width().unwrap()
     }
+    pub fn pointer_width_as_size(&self) -> target_lexicon::Size {
+        match self.pointer_width() {
+            target_lexicon::PointerWidth::U16 => {
+                unimplemented!("rQBE does not support 16 bit arches")
+            }
+            target_lexicon::PointerWidth::U32 => target_lexicon::Size::U32,
+            target_lexicon::PointerWidth::U64 => target_lexicon::Size::U64,
+        }
+    }
 
-    pub fn pointer_width_is_64(&self) -> bool {
+    fn pointer_width_is_64(&self) -> bool {
         let w = self.pointer_width();
         match w {
             target_lexicon::PointerWidth::U16 => {
@@ -119,7 +128,7 @@ impl CompilationTarget {
         self.endianness
     }
 
-    pub fn c_type_sizes(&self) -> target_lexicon::CDataModel {
+    fn c_type_sizes(&self) -> target_lexicon::CDataModel {
         self.c_type_sizes
     }
     pub fn type_word(&self) -> il::ILType {
@@ -135,10 +144,20 @@ impl CompilationTarget {
         tlsize_to_qbe_type(self.c_type_sizes.pointer_width())
     }
     pub fn type_single(&self) -> il::ILType {
-        tlsize_to_qbe_type(self.c_type_sizes.float_size())
+        match self.c_type_sizes.float_size() {
+            target_lexicon::Size::U8 => unimplemented!(),
+            target_lexicon::Size::U16 => unimplemented!(),
+            target_lexicon::Size::U32 => ILType::F32,
+            target_lexicon::Size::U64 => ILType::F64,
+        }
     }
     pub fn type_double(&self) -> il::ILType {
-        tlsize_to_qbe_type(self.c_type_sizes.double_size())
+        match self.c_type_sizes.double_size() {
+            target_lexicon::Size::U8 => unimplemented!(),
+            target_lexicon::Size::U16 => unimplemented!(),
+            target_lexicon::Size::U32 => ILType::F32,
+            target_lexicon::Size::U64 => ILType::F64,
+        }
     }
     pub const fn type_byte(&self) -> il::ILType {
         il::ILType::I8
