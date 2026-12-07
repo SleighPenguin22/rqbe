@@ -4,13 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-target-lexicon = { version = "0.13.5", features = ["std"] }
+target-lexicon = { version = "0.13.6", features = ["std"] }
 keyvec = {path="../keyvec"}
-thiserror = "2.0.20"
+thiserror = "2.0.21"
 strum = { version = "0.28.0", features = ["derive"] }
 petgraph = { version = "0.8.3", features = ["rayon"] }
-log = { version = "0.4.34", features = ["std"] }
+log = { version = "0.4.35", features = ["std"] }
 simplelog = { version = "0.12.2", default-features = false }
+rayon = "1.12.0"
 
 [lib]
 name = "librqbe"

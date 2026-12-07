@@ -43,7 +43,7 @@ impl<'thisbuilder> ILModuleBuilder {
     pub fn add_global_data(&'thisbuilder mut self) -> ILGlobalDataBuilder<'thisbuilder> {
         ILGlobalDataBuilder::new(self)
     }
-    fn intern_global_data(&mut self, data: ILDataDefinition) -> ILGlobal {
+    fn intern_global_data(&mut self, data: ILDataDefinition) -> StringKey {
         self.ctx.globals.get_key(data)
     }
     pub fn add_layout(&'thisbuilder mut self) -> ILLayoutBuilder {
@@ -53,7 +53,7 @@ impl<'thisbuilder> ILModuleBuilder {
     pub fn add_function(
         &'thisbuilder mut self,
         name: &str,
-        returns: ILType,
+        returns: ILABITyp,
     ) -> ILFunctionSignatureBuilder<'thisbuilder> {
         let string_id = crate::intern::intern_str(name);
         let skeleton = ILFunctionData {
@@ -111,7 +111,7 @@ impl<'module> ILGlobalDataBuilder<'module> {
         self.name = Some(sid);
         self
     }
-    pub fn finish_global(self) -> ILGlobal {
+    pub fn finish_global(self) -> StringKey {
         let data = ILDataDefinition {
             layout: self.layout.unwrap(),
             name: self.name.unwrap(),
@@ -209,7 +209,7 @@ impl<'m> ILFunctionBuilder<'m> {
         module: &'m mut ILModuleBuilder,
         name: StringKey,
         defined_id: ILFunction,
-        return_type: ILType,
+        return_type: ILABITyp,
     ) -> ILFunctionSignatureBuilder<'m> {
         Self {
             for_module: module,
@@ -223,7 +223,7 @@ impl<'m> ILFunctionBuilder<'m> {
         }
         .build_signature(return_type)
     }
-    pub fn build_signature(self, return_type: ILType) -> ILFunctionSignatureBuilder<'m> {
+    pub fn build_signature(self, return_type: ILABITyp) -> ILFunctionSignatureBuilder<'m> {
         ILFunctionSignatureBuilder::new(self).returns(return_type)
     }
 
@@ -269,7 +269,7 @@ impl<'m> ILFunctionBuilder<'m> {
     /// Insert a function call, discarding its return value
     ///
     /// If you want to save the returned value, use [`add_instruction().call()`]
-    pub fn add_call(&mut self, func: &str, args: &[(ILType, ILOperand)]) {
+    pub fn add_call(&mut self, func: &str, args: &[(ILABITyp, ILOperand)]) {
         let func = crate::intern::intern_str(func);
         self.push_nonassigned_call_into_block(ILCall {
             assignee: None,
@@ -281,7 +281,7 @@ impl<'m> ILFunctionBuilder<'m> {
     /// Insert a function call, discarding its return value
     ///
     /// If you want to save the returned value, use [`add_instruction().call()`]
-    pub fn add_variadic_call(&mut self, func: &str, args: &[(ILType, ILOperand)]) {
+    pub fn add_variadic_call(&mut self, func: &str, args: &[(ILABITyp, ILOperand)]) {
         let func = crate::intern::intern_str(func);
         self.push_nonassigned_call_into_block(ILCall {
             assignee: None,
@@ -442,8 +442,8 @@ impl<'module> ILFunctionBuilder<'module> {
 
 pub struct ILFunctionSignatureBuilder<'module> {
     for_function: ILFunctionBuilder<'module>,
-    returns: Option<ILType>,
-    param_types: Vec<ILType>,
+    returns: Option<ILABITyp>,
+    param_types: Vec<ILABITyp>,
     param_temps: Vec<ILTemp>,
     param_temp_gen: u32,
 }
@@ -457,7 +457,7 @@ impl<'module> ILFunctionSignatureBuilder<'module> {
             param_temp_gen: 0,
         }
     }
-    pub fn add_param(mut self, typ: ILType) -> Self {
+    pub fn add_param(mut self, typ: ILABITyp) -> Self {
         let param_idx = self.param_types.len();
         let id = format!("p{param_idx}");
         let id = crate::intern::intern_str(&id);
@@ -467,7 +467,7 @@ impl<'module> ILFunctionSignatureBuilder<'module> {
         self.param_temps.push(temp);
         self
     }
-    fn returns(mut self, typ: ILType) -> Self {
+    fn returns(mut self, typ: ILABITyp) -> Self {
         self.returns = Some(typ);
         self
     }
@@ -550,7 +550,7 @@ impl<'a, 'thisbuilder> ILInstructionBuilder<'a, 'thisbuilder, MissingValue> {
         self.into_has_instruction(data).epilogue()
     }
 
-    pub fn call(self, func: &str, args: &[(ILType, ILOperand)]) -> ILTemp {
+    pub fn call(self, func: &str, args: &[(ILABITyp, ILOperand)]) -> ILTemp {
         let assigns_to = Some((ILTemp::NonSSA(self.assignee), self.typ));
         let func = crate::intern::intern_str(func);
         self.for_function.push_assigned_call_into_block(ILCall {
@@ -570,48 +570,47 @@ impl<'a, 'thisbuilder> ILInstructionBuilder<'a, 'thisbuilder, MissingValue> {
 /// assignment to `binding_name: ILTemp`
 ///
 /// A block is declared like so:
-/// `|ilblock_binding| @block_label
+/// `@block_label
 ///  <temporaries>*
 ///  <terminator>
 ///`
-/// A Key for the constructed [`ILBlock`] is assigned to `ilblock_binding`
+/// A Key for the constructed [`ILBlock`] is assigned to `ilblock_label`
 /// and can be used later by the [`ILModule`] for querying the block
-/// using `module.get_block(ilblock_binding)`.
+/// using `module.get_block(ilblock_label)`.
 ///
 /// ```rust
 /// use librqbe::il::*;
 /// use librqbe::il::builder::*;
 /// let mut module_builder = librqbe::il::builder::ILModuleBuilder::start();
-/// let t_i8 = librqbe::il::ILTypeData::I8;
-/// let ti_i8 = module_builder.get_type_I8();
+/// let ti8 = librqbe::il::ILType::I8;
 /// let builder = &mut module_builder;
 ///
 /// use librqbe::builder_dsl;
 /// use librqbe::intern;
 /// builder_dsl!(func builder;
-///     function foo(ti_i8) -> ti_i8 {
-///         |start_block| @start
-///         |start_foo_temp| foo =t_i8 (3);
+///     function foo(ti8) -> ti8 {
+///         @start
+///         |start_foo_temp| foo =ti8 (3);
 ///         ! (jmpz foo, @bt, @bf)
 ///
-///         |bt_block| @bt
-///         |bt_a_temp| a =t_i8 (4);
+///         @bt
+///         |bt_a_temp| a =ti8 (4);
 ///         !(jmp @merge)
 ///
-///         |bf_block| @bf
-///         |bf_a_temp| a =t_i8 (5);
+///         @bf
+///         |bf_a_temp| a =ti8 (5);
 ///         !(jmp @merge)
 ///
-///         |merge_fin| @merge
+///         @merge
 ///         !(jmp @start)
 ///     }
 /// );
 ///
 /// let m = module_builder.finish();
-/// assert_eq!(m.entry_block_of_func(foo).label, start);
-/// assert_eq!(m.get_block(start_block).label, start);
-/// assert_eq!(m.get_block(bt_block).label, bt);
-/// assert_eq!(m.get_block(bf_block).label, bf);
+/// assert_eq!(m.entry_block_of_func(foo).label, start.label());
+/// assert_eq!(m.get_block(start).label, start.label());
+/// assert_eq!(m.get_block(bt).label, bt.label());
+/// assert_eq!(m.get_block(bf).label, bf.label());
 /// ```
 #[macro_export]
 macro_rules! builder_dsl {
