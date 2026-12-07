@@ -62,41 +62,41 @@ use petgraph::graphmap::DiGraphMap;
 use std::collections::{HashMap, VecDeque};
 use std::{collections::HashSet, fmt::Debug};
 
-use crate::StringKey;
 use crate::il::{
     self, ILBlockData, ILBlockIdentifier, ILBlockItem, ILCall, ILFunction, ILInstruction, ILModule,
     ILModuleContext, ILOperand, ILPhiNode, ILTemp, ILTerminator, ILType,
 };
+use crate::{StringKey, visit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CFGSymbolEvent {
     /// A temp whose value is a phi-node: `%t <- phi(...)`
     DefPhi(StringKey),
-    /// A temp-operand to a phi function `... <- phi(@b %t, ...)`
-    PhiUseLocal(StringKey),
     /// Definition of a temp: `%t <- ...`
     DefTemp(StringKey),
     /// Usage of a temporary: `... <- %t`
-    UseTemp(StringKey),
+    NonLiveUseTemp(StringKey),
     /// Usage of a global: `... <- $g`
     UseGlobal(StringKey),
     /// A call to a function `... <- $f(...)`
     Call(StringKey),
     PhiUseGlobal(StringKey),
-    LivenessUseTemp(StringKey),
+    /// Usage of a local that precedes any definition in the block,
+    ///
+    /// meaning that the variable must have been defined in a predecessor
+    LiveUseTemp(StringKey),
 }
 
 impl CFGSymbolEvent {
     const fn into_string_key(self) -> StringKey {
         match self {
-            CFGSymbolEvent::DefPhi(string_key)
-            | CFGSymbolEvent::PhiUseLocal(string_key)
-            | CFGSymbolEvent::Call(string_key)
-            | CFGSymbolEvent::DefTemp(string_key)
-            | CFGSymbolEvent::UseGlobal(string_key)
-            | CFGSymbolEvent::PhiUseGlobal(string_key)
-            | CFGSymbolEvent::LivenessUseTemp(string_key)
-            | CFGSymbolEvent::UseTemp(string_key) => string_key,
+            CFGSymbolEvent::DefPhi(t)
+            | CFGSymbolEvent::Call(t)
+            | CFGSymbolEvent::DefTemp(t)
+            | CFGSymbolEvent::UseGlobal(t)
+            | CFGSymbolEvent::PhiUseGlobal(t)
+            | CFGSymbolEvent::LiveUseTemp(t)
+            | CFGSymbolEvent::NonLiveUseTemp(t) => t,
         }
     }
 }
@@ -105,10 +105,9 @@ impl std::fmt::Display for CFGSymbolEvent {
         let s = self.into_string_key().unintern();
         let prefix = match self {
             CFGSymbolEvent::DefTemp(_) => "%",
-            CFGSymbolEvent::LivenessUseTemp(_) | CFGSymbolEvent::UseTemp(_) => "<- %",
+            CFGSymbolEvent::LiveUseTemp(_) | CFGSymbolEvent::NonLiveUseTemp(_) => "<- %",
             CFGSymbolEvent::Call(_) => "<- $",
             CFGSymbolEvent::DefPhi(_) => "%",
-            CFGSymbolEvent::PhiUseLocal(_) => "<- phi %",
             CFGSymbolEvent::PhiUseGlobal(_) => "<- phi $",
             CFGSymbolEvent::UseGlobal(_) => "<- $",
         };
@@ -116,11 +115,10 @@ impl std::fmt::Display for CFGSymbolEvent {
             CFGSymbolEvent::DefTemp(_) => " <-",
             CFGSymbolEvent::Call(_) => "()",
             CFGSymbolEvent::DefPhi(_) => " <- phi",
-            CFGSymbolEvent::UseTemp(_)
-            | CFGSymbolEvent::PhiUseLocal(_)
+            CFGSymbolEvent::NonLiveUseTemp(_)
             | CFGSymbolEvent::PhiUseGlobal(_)
             | CFGSymbolEvent::UseGlobal(_)
-            | CFGSymbolEvent::LivenessUseTemp(_) => "",
+            | CFGSymbolEvent::LiveUseTemp(_) => "",
         };
         write!(f, "{prefix}{s}{suffix}")
     }
@@ -156,9 +154,10 @@ impl EmitCFGEvents for il::ILOperand {
         match self {
             il::ILOperand::Temp(temp) => {
                 if !sink.contains(&CFGSymbolEvent::DefTemp(temp.name())) {
-                    sink.push(CFGSymbolEvent::LivenessUseTemp(temp.name()));
+                    sink.push(CFGSymbolEvent::LiveUseTemp(temp.name()));
+                } else {
+                    sink.push(CFGSymbolEvent::NonLiveUseTemp(temp.name()))
                 }
-                sink.push(CFGSymbolEvent::UseTemp(temp.name()))
             }
             il::ILOperand::Global(string_key) => sink.push(CFGSymbolEvent::UseGlobal(*string_key)),
             _ => {}
@@ -176,7 +175,11 @@ impl EmitCFGEvents for il::ILBlockItem {
                 ilinstruction.emit_cfg_events(sink);
                 sink.push(CFGSymbolEvent::DefTemp(iltemp.name()));
             }
-            il::ILBlockItem::Store(_iltype, iloperand, iloperand1) => {
+            il::ILBlockItem::Store {
+                as_type: _iltype,
+                value: iloperand,
+                address: iloperand1,
+            } => {
                 iloperand.emit_cfg_events(sink);
                 iloperand1.emit_cfg_events(sink);
             }
@@ -197,9 +200,10 @@ impl EmitCFGEvents for il::ILBlockData {
                         if !(sink.contains(&CFGSymbolEvent::DefTemp(t.name()))
                             && sink.contains(&CFGSymbolEvent::DefPhi(t.name())))
                         {
-                            sink.push(CFGSymbolEvent::LivenessUseTemp(t.name()));
+                            sink.push(CFGSymbolEvent::LiveUseTemp(t.name()));
+                        } else {
+                            sink.push(CFGSymbolEvent::NonLiveUseTemp(t.name()))
                         }
-                        sink.push(CFGSymbolEvent::PhiUseLocal(t.name()))
                     }
                     il::ILOperand::Global(string_id) => {
                         sink.push(CFGSymbolEvent::PhiUseGlobal(*string_id))
@@ -213,7 +217,7 @@ impl EmitCFGEvents for il::ILBlockData {
             item.emit_cfg_events(sink);
         }
         match self.terminator {
-            ILTerminator::BranchIf(iloperand, ..) => iloperand.emit_cfg_events(sink),
+            ILTerminator::Jnz(iloperand, ..) => iloperand.emit_cfg_events(sink),
             ILTerminator::ReturnVal(iloperand) => iloperand.emit_cfg_events(sink),
             _ => {}
         }
@@ -245,9 +249,14 @@ impl EmitCFGEvents for il::ILFunctionData {
 
 /// The main structure that keeps track of metadata related to the SSA-ification of an
 /// [`ILModule`]
+///
+/// This graph can be reused across the SSA-ification of multiple [`ILFunction`]'s.
+///
+/// After construction and
+/// [`ILModule`]
 #[derive(Debug, Clone)]
 pub struct ControlFlowGraph {
-    cfg: DiGraphMap<ILBlockIdentifier, ()>,
+    pub(crate) graph: DiGraphMap<ILBlockIdentifier, ()>,
     domfrontiers: HashMap<ILBlockIdentifier, HashSet<ILBlockIdentifier>>,
     def_uses: HashMap<ILBlockIdentifier, Vec<CFGSymbolEvent>>,
 }
@@ -259,7 +268,7 @@ impl ControlFlowGraph {
         &self,
         cfg_node: ILBlockIdentifier,
     ) -> impl Iterator<Item = ILBlockIdentifier> {
-        self.cfg
+        self.graph
             .edges_directed(cfg_node, petgraph::Direction::Outgoing)
             .map(|(_cfg_node, dest, _)| dest)
     }
@@ -269,7 +278,7 @@ impl ControlFlowGraph {
         &self,
         cfg_node: ILBlockIdentifier,
     ) -> impl Iterator<Item = ILBlockIdentifier> + '_ {
-        self.cfg
+        self.graph
             .edges_directed(cfg_node, petgraph::Direction::Incoming)
             .map(|(src, _cfg_node, _)| src)
     }
@@ -282,12 +291,10 @@ impl ControlFlowGraph {
     fn compute_domfrontiers(
         &mut self,
         function_entry_block: ILBlockIdentifier,
-        ctx: &ILModuleContext,
     ) -> Result<(), TempUsageError> {
         let domtree = self.domtree(function_entry_block);
-        let bottomup = DomTreeDFSPostOrder::build(&domtree, self);
+        let bottomup = visit::DomTreeBottomUp::new(&domtree, self);
         for x in bottomup {
-            self.verify_usages(x, &domtree, ctx)?;
             self.compute_single_domfrontier(x, &domtree);
         }
         Ok(())
@@ -334,91 +341,12 @@ impl ControlFlowGraph {
         &self,
         root: ILBlockIdentifier,
     ) -> petgraph::algo::dominators::Dominators<ILBlockIdentifier> {
-        debug_assert!(self.cfg.contains_node(root));
-        petgraph::algo::dominators::simple_fast(&self.cfg, root)
+        debug_assert!(self.graph.contains_node(root));
+        petgraph::algo::dominators::simple_fast(&self.graph, root)
     }
 
     fn nodes(&self) -> petgraph::graphmap::Nodes<'_, ILBlockIdentifier> {
-        self.cfg.nodes()
-    }
-
-    fn verify_usages(
-        &self,
-        x @ ILBlockIdentifier(func, _label): ILBlockIdentifier,
-        domtree: &Dominators<ILBlockIdentifier>,
-        ctx: &ILModuleContext,
-    ) -> Result<(), TempUsageError> {
-        let def_uses = self.def_uses[&x].as_slice();
-
-        for event in def_uses {
-            match event {
-                CFGSymbolEvent::UseTemp(temp) | CFGSymbolEvent::PhiUseLocal(temp) => {
-                    if let TempDefinitionKind::NeverDefined =
-                        self.search_definition(*temp, x, domtree)
-                    {
-                        return Err(TempUsageError::UseBeforeDefinition {
-                            culprit: *temp,
-                            used_in: x,
-                            func_name: ctx.get_func_name(func),
-                        });
-                    } else if let TempDefinitionKind::DefinedInNonDominator { nearest_def } =
-                        self.search_definition(*temp, x, domtree)
-                    {
-                        return Err(TempUsageError::MaybeUsedBeforeDefinition {
-                            culprit: *temp,
-                            used_in: x,
-                            nearest_def,
-                            func_name: ctx.get_func_name(func),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn search_definition(
-        &self,
-        usage: StringKey,
-        x: ILBlockIdentifier,
-        domtree: &Dominators<ILBlockIdentifier>,
-    ) -> TempDefinitionKind {
-        let mut candidate_block = x;
-        loop {
-            if let res @ TempDefinitionKind::Defined =
-                self.search_definition_in_events(usage, candidate_block)
-            {
-                return res;
-            }
-
-            if let Some(new_candidate) = domtree.immediate_dominator(candidate_block) {
-                candidate_block = new_candidate;
-            } else {
-                break;
-            }
-        }
-        for pred in self.get_predecessors(x) {
-            if let TempDefinitionKind::Defined = self.search_definition_in_events(usage, pred) {
-                return TempDefinitionKind::DefinedInNonDominator { nearest_def: pred };
-            }
-        }
-        TempDefinitionKind::NeverDefined
-    }
-
-    fn search_definition_in_events(
-        &self,
-        usage: StringKey,
-        candidate: ILBlockIdentifier,
-    ) -> TempDefinitionKind {
-        for event in self.def_uses[&candidate].iter().rev() {
-            if let CFGSymbolEvent::DefTemp(def) | CFGSymbolEvent::DefPhi(def) = event
-                && *def == usage
-            {
-                return TempDefinitionKind::Defined;
-            }
-        }
-        TempDefinitionKind::NeverDefined
+        self.graph.nodes()
     }
 
     fn defs_in(&self, block: ILBlockIdentifier) -> impl Iterator<Item = StringKey> {
@@ -434,7 +362,7 @@ impl ControlFlowGraph {
         self.def_uses[&block]
             .iter()
             .filter_map(|event| match event {
-                CFGSymbolEvent::LivenessUseTemp(t) | CFGSymbolEvent::PhiUseLocal(t) => Some(t),
+                CFGSymbolEvent::LiveUseTemp(t) | CFGSymbolEvent::NonLiveUseTemp(t) => Some(t),
                 _ => None,
             })
             .copied()
@@ -499,7 +427,7 @@ impl std::fmt::Display for TempUsageError {
 impl ControlFlowGraph {
     pub fn empty() -> Self {
         Self {
-            cfg: Default::default(),
+            graph: Default::default(),
             domfrontiers: HashMap::new(),
             def_uses: HashMap::new(),
         }
@@ -510,10 +438,10 @@ impl ControlFlowGraph {
         let mut s = CFGGraphBuilder::new(for_module).construct_cfg();
         let cfg_elapsed = start.elapsed();
         for f in for_module.functions().keys() {
-            s.compute_domfrontiers(
-                ILBlockIdentifier(f, for_module.entry_block_of_func(f).label),
-                &for_module.ctx,
-            )?;
+            s.compute_domfrontiers(ILBlockIdentifier(
+                f,
+                for_module.entry_block_of_func(f).label,
+            ))?;
         }
         let dfs_elapsed = start.elapsed();
         trace!(
@@ -525,7 +453,7 @@ impl ControlFlowGraph {
     }
 
     pub fn clear(&mut self) {
-        self.cfg.clear();
+        self.graph.clear();
     }
 
     /// Perform `add_predecessor(dest,src)` and `add_successor(src,dest)`
@@ -544,7 +472,7 @@ impl ControlFlowGraph {
         src: StringKey,
         dest: StringKey,
     ) {
-        self.cfg.add_edge(
+        self.graph.add_edge(
             ILBlockIdentifier(func_id, src),
             ILBlockIdentifier(func_id, dest),
             (),
@@ -555,7 +483,7 @@ impl ControlFlowGraph {
     /// calling this function multiple times for the same node
     /// has no effect
     fn add_node(&mut self, func_id: ILFunction, id: StringKey) {
-        self.cfg.add_node(ILBlockIdentifier(func_id, id));
+        self.graph.add_node(ILBlockIdentifier(func_id, id));
     }
 
     fn fmt_func_block_id_uninterned(ctx: &ILModuleContext, node: ILBlockIdentifier) -> String {
@@ -645,7 +573,11 @@ impl ILBlockItem {
                 }
             }
             ILBlockItem::AssignInstr(_, _, ilinstruction) => ilinstruction.number_usage(stacks),
-            ILBlockItem::Store(_, val, addr) => {
+            ILBlockItem::Store {
+                as_type: _,
+                value: val,
+                address: addr,
+            } => {
                 val.rename_use(stacks);
                 addr.rename_use(stacks);
             }
@@ -708,7 +640,7 @@ impl ControlFlowGraph {
                 fmt_block_events
             );
         }
-        for (a, b, _) in self.cfg.all_edges() {
+        for (a, b, _) in self.graph.all_edges() {
             s += &format!(
                 "    cfg{} -> cfg{}\n",
                 ControlFlowGraph::fmt_func_block_id_interned(a),
@@ -824,7 +756,7 @@ impl<'m> CFGGraphBuilder<'m> {
             ILTerminator::Jmp(dest) => {
                 self.graph.add_link(func_id, cur_block, dest);
             }
-            ILTerminator::BranchIf(_, btrue, bfalse) => {
+            ILTerminator::Jnz(_, btrue, bfalse) => {
                 self.graph
                     .add_intra_functional_cfg_edge(func_id, cur_block, btrue);
                 self.graph
@@ -841,73 +773,6 @@ impl<'m> CFGGraphBuilder<'m> {
     }
 }
 
-struct DomTreeDFSPostOrder<'d> {
-    domtree: &'d Dominators<ILBlockIdentifier>,
-    cfg: &'d ControlFlowGraph,
-    visiting_queue: DomTreeVisitor,
-}
-
-/// This iterator wraps a Vec to provide a stack-like iterator
-/// It guarantees for all nodes `n` in the DomTree,
-/// that all of `n`'s children are returned from the iterator
-/// before `n` itself is, aka postorder traversal.
-struct DomTreeVisitor(Vec<ILBlockIdentifier>);
-
-impl DomTreeVisitor {
-    fn push(&mut self, v: ILBlockIdentifier) {
-        self.0.push(v);
-    }
-}
-impl Iterator for DomTreeVisitor {
-    type Item = ILBlockIdentifier;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.pop()
-    }
-    fn count(self) -> usize {
-        self.0.len()
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.0.len(), Some(self.0.len()))
-    }
-}
-impl ExactSizeIterator for DomTreeVisitor {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<'d> DomTreeDFSPostOrder<'d> {
-    fn build(
-        domtree: &'d Dominators<ILBlockIdentifier>,
-        cfg: &'d ControlFlowGraph,
-    ) -> DomTreeVisitor {
-        Self {
-            domtree,
-            cfg,
-            visiting_queue: DomTreeVisitor(Vec::with_capacity(cfg.cfg.node_count())),
-        }
-        .iter()
-    }
-
-    fn iter(mut self) -> DomTreeVisitor {
-        let mut dfs_stack = Vec::with_capacity(self.cfg.cfg.node_count());
-        dfs_stack.push(self.domtree.root());
-
-        // instead of push_front and then turning it into a Vec,
-        // We could also define a little iterator wrapper that wraos a Vec and
-        // acts like a stack, to save the `.into_iter().collect()` call
-        self.visiting_queue.push(self.domtree.root());
-
-        while let Some(visit) = dfs_stack.pop() {
-            let ds = self.domtree.immediately_dominated_by(visit);
-            for d in ds {
-                self.visiting_queue.push(d);
-                dfs_stack.push(d);
-            }
-        }
-        self.visiting_queue
-    }
-}
 struct DomTreeDOT<'a> {
     ctx: &'a ILModuleContext,
     cfg: &'a ControlFlowGraph,
@@ -946,7 +811,7 @@ impl<'a> DomTreeDOT<'a> {
     ) {
         // use a bottom up to guarantee each node gets
         // visited exactly once
-        let bottomup = DomTreeDFSPostOrder::build(domtree, self.cfg);
+        let bottomup = visit::DomTreeBottomUp::new(domtree, self.cfg);
         for n in bottomup {
             if let Some(dom) = domtree.immediate_dominator(n) {
                 dom_relation.push((dom, n));
@@ -957,7 +822,7 @@ impl<'a> DomTreeDOT<'a> {
 
 /// This struct has methods that insert phi-functions into a given module.
 pub struct PhiNodeInsertion {
-    cfg: ControlFlowGraph,
+    pub cfg: ControlFlowGraph,
 }
 
 #[derive(Default)]
@@ -1013,6 +878,10 @@ impl<'m> PhiNodeInsertion {
         temp: StringKey,
     ) -> bool {
         self.meta_of(meta, node).live_out.insert(temp)
+    }
+
+    pub fn cfg(&self) -> &ControlFlowGraph {
+        &self.cfg
     }
 }
 
@@ -1140,7 +1009,7 @@ impl PhiNodeInsertion {
                 }
             }
             match block.terminator {
-                ILTerminator::BranchIf(operand, ..) | ILTerminator::ReturnVal(operand) => {
+                ILTerminator::Jnz(operand, ..) | ILTerminator::ReturnVal(operand) => {
                     self.add_temp_operand_to_all_vars(all_vars, &operand);
                 }
                 _ => {}
@@ -1327,7 +1196,10 @@ fn push_var_into_phinode(
 #[cfg(test)]
 mod tests {
 
-    use crate::builder_dsl;
+    use crate::{
+        builder_dsl,
+        il::{ILABITyp, ILType},
+    };
 
     macro_rules! phis {
     ($($label:expr => $op:expr),*) => {{
@@ -1409,12 +1281,12 @@ mod tests {
     #[test]
     fn ssa_defined_in_dominator() {
         let mut build = crate::il::builder::ILModuleBuilder::start();
-        let type_i8_interned = build.get_type_I8();
-        let type_i8 = il::ILType::I8;
+        let abi_i8 = ILABITyp::nonsigned(ILType::I8);
+        let type_i8 = ILType::I8;
         let builder = &mut build;
 
         builder_dsl!(func builder;
-        function foo(type_i8_interned) -> type_i8_interned {
+        function foo(abi_i8) -> abi_i8 {
             @start
             |start_a| a =type_i8 (3);
             |cond| cond =type_i8 (1);
@@ -1445,11 +1317,12 @@ mod tests {
     #[test]
     fn ssa_defined_in_all_predecessors_simple() {
         let mut build = crate::il::builder::ILModuleBuilder::start();
-        let ti8 = il::ILType::I8;
+        let ti8 = ILType::I8;
+        let abii8 = ILABITyp::nonsigned(ti8);
         let builder = &mut build;
 
         builder_dsl!(func builder;
-        function foo(ti8) -> ti8 {
+        function foo(abii8) -> abii8 {
             @start
             |cond| cond =ti8 (1);
             !(jmpz cond, @bt, @bf)
@@ -1480,11 +1353,12 @@ mod tests {
     #[test]
     fn ssa_defined_in_all_predecessors_many_tall() {
         let mut build = crate::il::builder::ILModuleBuilder::start();
-        let ti8 = il::ILType::I8;
+        let ti8 = ILType::I8;
+        let abii8 = ILABITyp::nonsigned(ti8);
         let builder = &mut build;
 
         builder_dsl!(func builder;
-        function foo(ti8) -> ti8 {
+        function foo(abii8) -> abii8{
             @start
             |cond| cond =ti8 (1);
             !(jmpz cond, @bt, @bf)
@@ -1527,11 +1401,12 @@ mod tests {
     #[test]
     fn ssa_defined_in_predecessors_many_wide() {
         let mut build = crate::il::builder::ILModuleBuilder::start();
-        let ti8 = il::ILType::I8;
+        let abii8 = ILABITyp::nonsigned(ILType::I8);
+        let ti8 = ILType::I8;
         let builder = &mut build;
 
         builder_dsl!(func builder;
-        function foo(ti8) -> ti8 {
+        function foo(abii8) -> abii8 {
             @start
             |cond| cond =ti8 (1);
             !(jmpz cond, @ba, @bb)
