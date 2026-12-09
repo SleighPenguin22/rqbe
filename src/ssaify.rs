@@ -626,6 +626,13 @@ impl ILInstruction {
         }
     }
 }
+impl ILTerminator {
+    pub(crate) fn rename_uses(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
+        if let ILTerminator::Jnz(cond, ..) | ILTerminator::ReturnVal(cond) = self {
+            cond.rename_use(stacks)
+        }
+    }
+}
 
 // DOT dumping
 impl ControlFlowGraph {
@@ -1056,8 +1063,12 @@ impl PhiNodeInsertion {
         // so that the block can use its definitions in its items
         for item in &mut cur_block.items {
             item.rename_uses(stacks);
+        }
+        cur_block.terminator.rename_uses(stacks);
+        for item in &mut cur_block.items {
             item.rename_defs(stacks);
         }
+
         for y in self.cfg.get_successors(label) {
             let t_block = ctx.get_block_mut(y);
             for phi in &mut t_block.phis {
