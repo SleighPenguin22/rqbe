@@ -66,6 +66,7 @@ use crate::il::{
     self, ILBlockData, ILBlockIdentifier, ILBlockItem, ILCall, ILFunction, ILInstruction, ILModule,
     ILModuleContext, ILOperand, ILPhiNode, ILTemp, ILTerminator, ILType,
 };
+use crate::visit::DomTreeTopDown;
 use crate::{StringKey, visit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -890,6 +891,88 @@ impl<'m> PhiNodeInsertion {
     pub fn cfg(&self) -> &ControlFlowGraph {
         &self.cfg
     }
+
+    /// replace each phi node with explicit assignemnts to the phi-assignee in the
+    /// corresponding predecessor.
+    ///
+    /// This function should be called when SSA is no longer needed
+    ///
+    /// ```
+    /// @cond
+    /// %cond =w ...
+    /// jnz %cond, @take, @notake
+    ///
+    /// @take
+    /// %x.0 =w copy 3
+    /// jmp @merge
+    ///
+    /// @notake
+    /// %x.1 =w copy 4
+    /// jmp @merge
+    ///
+    /// @merge
+    /// %x.2 =w phi @take %x.0, @notake %x.1
+    /// ret %x.2
+    /// ```
+    ///
+    /// would be converted into:
+    /// ```
+    /// @cond
+    /// %cond =w ...
+    /// jnz %cond, @take, @notake
+    ///
+    /// @take
+    /// %x.0 =w copy 3
+    /// %x.2 =w copy %x.0
+    /// jmp @merge
+    ///
+    /// @notake
+    /// %x.1 =w copy 4
+    /// %x.2 =w copy %x.1
+    /// jmp @merge
+    ///
+    /// @merge
+    /// ret %x.2
+    /// ```
+    pub fn dessaify_function(&self, f: ILFunction, module: &mut ILModule) {
+        let entry = module.entry_block_identifier_of_func(f);
+        let topdown = DomTreeTopDown::new(&self.cfg, &self.cfg.domtree(entry));
+        for b in topdown.iter() {
+            let bdata = module.get_block(b);
+
+            if bdata.phis.is_empty() {
+                continue;
+            } else {
+                // only fetch predecessors when there is a phi-node
+                let mut preds: Vec<_> = self.cfg.get_predecessors(b).collect();
+                let mut phis = bdata.phis.clone();
+
+                // we sort predecessors and incoming-operands by their label
+                // so that do not have to search for their label but can instead use an
+                // `enumerate()`
+                //
+                // this means that the `i`'th predecessors `P` of a block `B` assigns to
+                // the `i`'th incoming-operand in any given phi node of `B`
+                for p in &mut phis {
+                    p.incoming.sort_by_key(|a| a.0);
+                }
+                preds.sort_by_key(|a| a.1);
+
+                for phi in phis {
+                    for (i, &p) in preds.iter().enumerate() {
+                        let de_ssaified_assignment = ILBlockItem::AssignInstr(
+                            phi.assignee,
+                            phi.typ,
+                            ILInstruction::Copy(phi.incoming[i].1),
+                        );
+
+                        module.get_block_mut(p).items.push(de_ssaified_assignment);
+                    }
+                }
+            }
+            module.get_block_mut(b).phis.clear();
+        }
+    }
 }
 
 impl PhiNodeInsertion {
@@ -1037,6 +1120,10 @@ impl PhiNodeInsertion {
     ) {
         let mut stacks: HashMap<StringKey, (u32, Vec<u32>)> = HashMap::new();
         let entry = ctx.entry_block_of_func(function).label;
+        let funcdata = &mut ctx.ctx.functions[function];
+        for param in &mut funcdata.signature.param_temporaries {
+            param.rename_lhs_def(&mut stacks);
+        }
         self.rename_block_items(
             domtree,
             ILBlockIdentifier(function, entry),
@@ -1095,7 +1182,7 @@ impl PhiNodeInsertion {
     /// Insert phi-nodes and rename temporaries.
     ///
     /// After this function returns, `module` will be in pruned SSA form.
-    pub fn visit_function(&mut self, f: ILFunction, module: &mut ILModule) {
+    pub fn ssaify_function(&mut self, f: ILFunction, module: &mut ILModule) {
         // block state for the liveness and phi insertion algorithms
         let mut meta = HashMap::new();
         self.compute_liveness(module, f, &mut meta);
@@ -1204,6 +1291,7 @@ fn push_var_into_phinode(
     }
     p.sort_incoming_by_label();
 }
+
 #[cfg(test)]
 mod tests {
 
@@ -1318,7 +1406,7 @@ mod tests {
 
         let mut m = build.finish();
         let cfg = ControlFlowGraph::build(&m).unwrap();
-        PhiNodeInsertion::new(cfg).visit_function(foo, &mut m);
+        PhiNodeInsertion::new(cfg).ssaify_function(foo, &mut m);
         check_phi_operands!(
             m.get_block(merge).phis;
             {}
@@ -1355,7 +1443,7 @@ mod tests {
 
         let mut m = build.finish();
         let cfg = ControlFlowGraph::build(&m).unwrap();
-        PhiNodeInsertion::new(cfg).visit_function(foo, &mut m);
+        PhiNodeInsertion::new(cfg).ssaify_function(foo, &mut m);
         check_phi_operands!(
             &m.get_block(merge).phis; 1:
             merge_a ; {bf => bf_a, bt => bt_a}
@@ -1400,7 +1488,7 @@ mod tests {
 
         let mut m = build.finish();
         let cfg = ControlFlowGraph::build(&m).unwrap();
-        PhiNodeInsertion::new(cfg).visit_function(foo, &mut m);
+        PhiNodeInsertion::new(cfg).ssaify_function(foo, &mut m);
         check_phi_operands!(
             &m.get_block(merge).phis; 4:
             merge_a ; {bf => bf_a, bt => bt_a},
@@ -1452,7 +1540,7 @@ mod tests {
 
         let mut m = build.finish();
         let cfg = ControlFlowGraph::build(&m).unwrap();
-        PhiNodeInsertion::new(cfg).visit_function(foo, &mut m);
+        PhiNodeInsertion::new(cfg).ssaify_function(foo, &mut m);
         check_phi_operands!(
             &m.get_block(merge).phis; 1:
             merge_a ; {b0 => b0_a, b1 => b1_a, b2 => b2_a, b3 => b3_a}
