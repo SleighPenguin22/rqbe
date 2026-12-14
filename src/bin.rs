@@ -31,17 +31,24 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
     };
     let pretty_cfg = cfg.dump_cfg_dot(module.ctx());
     let pretty_domtree = cfg.dump_domtree_dot(module.ctx());
-    let s_before = module.display_module();
+    let module_immparsed = module.display_module();
     let mut phi_inserter = PhiNodeInsertion::new(cfg);
     let func_keys: Vec<_> = module.functions().keys().collect();
-    for f in func_keys {
-        phi_inserter.visit_function(f, &mut module);
+    for &f in &func_keys {
+        phi_inserter.ssaify_function(f, &mut module);
     }
-    let s_after = module.display_module();
+    let module_ssa_pretty = module.display_module();
+
+    // opts
+
+    for &f in &func_keys {
+        phi_inserter.dessaify_function(f, &mut module);
+    }
+    let module_dessa_pretty = module.display_module();
 
     // let locked = LOCK_STDOUT.lock().unwrap();
-    println!("before phi\n{s_before}\n\nafter phi:\n{s_after}");
-    println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
+    println!("before phi\n{module_immparsed}\n\nafter phi:\n{module_dessa_pretty}");
+    // println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
     // drop(locked);
 
     let mut errs = vec![];
@@ -57,7 +64,10 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
         return Err(Box::new(efirst));
     }
 
-    let checked = librqbe::il::preprocessed::Module::buid_module(module, phi_inserter.cfg);
+    let checked = librqbe::il::preprocessed::Module::build_module(module, phi_inserter.cfg);
+    let mut codegen = librqbe::codegen::select_backend(Arc::clone(&target));
+    let asm = codegen.emit_module(checked, librqbe::codegen::AssemblyDebugLevel::TraceModule);
+    println!("asm:\n{}", asm.buffer());
 
     Ok(())
 }
@@ -73,7 +83,7 @@ enum QBEDriverError {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     simplelog::SimpleLogger::init(log::LevelFilter::Error, simplelog::Config::default()).unwrap();
-    let t = std::sync::Arc::new(CompilationTarget::host());
+    let target = std::sync::Arc::new(CompilationTarget::host());
 
     // std::thread::scope(|s| {
     //     let mut handles = Vec::with_capacity(args.len());
@@ -91,8 +101,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.is_empty() {
         return Err(Box::new(QBEDriverError::MissingInputFiles));
     }
+    println!("launchgin rQBE for target triple {}", target.triple());
     for path in &args {
-        match thread_work(path, Arc::clone(&t)) {
+        match thread_work(path, Arc::clone(&target)) {
             Ok(it) => it,
             Err(err) => {
                 error!("{err}");

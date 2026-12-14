@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use keyvec::{KeySet, KeyVec, internkey};
 
 use crate::StringKey;
@@ -5,6 +7,7 @@ use crate::StringKey;
 internkey!(ILGlobal);
 
 internkey!(ILFunction);
+internkey!(ILDataLayoutKey);
 
 internkey!(SSATemporary);
 
@@ -24,6 +27,8 @@ impl ILBlockIdentifier {
 pub struct ILModuleContext {
     pub(crate) globals: KeySet<StringKey, ILDataDefinition>,
     pub(crate) functions: KeyVec<ILFunction, ILFunctionData>,
+    pub(crate) layouts: KeySet<ILDataLayoutKey, ILDataLayout>,
+    pub(crate) layout_names: HashMap<StringKey, ILDataLayoutKey>,
 }
 
 impl ILModuleContext {
@@ -31,6 +36,8 @@ impl ILModuleContext {
         Self {
             globals: KeySet::with_capacity(n),
             functions: KeyVec::with_capacity(n),
+            layouts: KeySet::with_capacity(n),
+            layout_names: HashMap::with_capacity(n),
         }
     }
     pub fn functions(&self) -> &KeyVec<ILFunction, ILFunctionData> {
@@ -55,33 +62,8 @@ impl ILModuleContext {
         self.functions[function].entry_block_mut()
     }
 
-    pub fn layout_as_aggregate_type(&mut self, layout: StringKey) -> ILType {
+    pub fn layout_name_as_aggregate_type(&mut self, layout: StringKey) -> ILType {
         ILType::Aggregate(layout)
-    }
-
-    #[allow(nonstandard_style)]
-    pub fn get_type_I8(&self) -> ILType {
-        ILType::I8
-    }
-    #[allow(nonstandard_style)]
-    pub fn get_type_I16(&self) -> ILType {
-        ILType::I16
-    }
-    #[allow(nonstandard_style)]
-    pub fn get_type_I32(&self) -> ILType {
-        ILType::I32
-    }
-    #[allow(nonstandard_style)]
-    pub fn get_type_I64(&self) -> ILType {
-        ILType::I64
-    }
-    #[allow(nonstandard_style)]
-    pub fn get_type_F32(&self) -> ILType {
-        ILType::F32
-    }
-    #[allow(nonstandard_style)]
-    pub fn get_type_F64(&self) -> ILType {
-        ILType::F64
     }
 
     pub(crate) fn get_func_name(&self, func: ILFunction) -> StringKey {
@@ -114,10 +96,8 @@ impl ILModule {
         &self.ctx
     }
 
-    pub fn get_block_mut(
-        &mut self,
-        ILBlockIdentifier(func_id, string_key): ILBlockIdentifier,
-    ) -> &mut ILBlockData {
+    pub fn get_block_mut(&mut self, block_identifier: ILBlockIdentifier) -> &mut ILBlockData {
+        let ILBlockIdentifier(func_id, string_key) = block_identifier;
         self.ctx.functions[func_id].find_block_mut(string_key)
     }
     pub fn get_block(&self, block: ILBlockIdentifier) -> &ILBlockData {
@@ -145,25 +125,26 @@ impl ILModule {
         match typ {
             ILType::I8 => 1,
             ILType::I16 => 2,
-            ILType::I32 => 4,
-            ILType::I64 => 8,
-            ILType::F32 => 4,
-            ILType::F64 => 8,
+            ILType::I32 | ILType::F32 => 4,
+            ILType::I64 | ILType::F64 => 8,
             ILType::Zero => 0,
-            ILType::Aggregate(string_key) => self.size_of_layout(string_key),
+            ILType::Aggregate(layout_name) => {
+                self.size_of_layout(self.ctx.layout_names[&layout_name])
+            }
         }
     }
 
     pub(crate) fn size_of_global(&self, glob: &ILDataDefinition) -> u32 {
-        glob.layout
-            .field_declarations
-            .iter()
-            .map(|decl| self.size_bytes_of_type(*decl))
-            .sum()
+        self.size_of_layout(glob.layout)
     }
 
-    fn size_of_layout(&self, layout: StringKey) -> u32 {
-        todo!()
+    fn size_of_layout(&self, layout: ILDataLayoutKey) -> u32 {
+        let layout = &self.ctx.layouts[layout];
+        layout
+            .field_declarations
+            .iter()
+            .map(|&decl| self.size_bytes_of_type(decl))
+            .sum()
     }
 }
 
@@ -516,7 +497,7 @@ impl ILPhiNode {
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
 pub struct ILDataDefinition {
     pub linkage: ILLinkage,
-    pub layout: ILDataLayout,
+    pub layout: ILDataLayoutKey,
     pub align: Option<usize>,
     pub name: StringKey,
     pub items: Box<[ILDataItem]>,
@@ -691,15 +672,46 @@ pub enum ILLinkage {
 pub mod builder;
 
 pub mod preprocessed {
-    internkey!(VirtualRegister u32);
+    #[derive(PartialEq, Eq, Copy, Clone, Hash, PartialOrd, Ord)]
+    #[repr(transparent)]
+    pub struct VirtualRegister(u32);
+
+    internkey!(impl VirtualRegister, u32);
+    impl std::fmt::Debug for VirtualRegister {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "vreg{}", self.0)
+        }
+    }
     static CURRENT_VREG: AtomicU32 = AtomicU32::new(0);
     /// generate a fresh virtual register
     fn fresh_virtual_reg() -> VirtualRegister {
         let cur = CURRENT_VREG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         VirtualRegister(cur)
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct VirtualRegisterMetaData {
+        pub(crate) purpose: VirtualRegisterPurpose,
+        pub(crate) size_bytes: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum VirtualRegisterPurpose {
+        /// This virtual regster represents a local variable,
+        /// so it should be stored in an ABI-valid way
+        /// In the arm64-sysV case, its stack slot should be 16-byte aligned
+        LocalVar(StringKey),
+        Temporary,
+    }
     impl Module {
-        pub fn buid_module(module: super::ILModule, cfg: ControlFlowGraph) -> Self {
+        fn get_vreg_of(
+            &self,
+            unique: UniqueTemp,
+            regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
+        ) -> VirtualRegister {
+            *regmap.entry(unique).or_insert_with(fresh_virtual_reg)
+        }
+
+        pub fn build_module(module: super::ILModule, cfg: ControlFlowGraph) -> Self {
             let s = Self {
                 functions: KeyVec::new(),
                 globals: KeyVec::new(),
@@ -707,17 +719,24 @@ pub mod preprocessed {
                 cfg,
             };
             let mut regmap = HashMap::new();
-            s.build(module, &mut regmap)
+            let mut vreg_meta = HashMap::new();
+            s.build(module, &mut regmap, &mut vreg_meta)
         }
 
         fn build(
             mut self,
             module: super::ILModule,
             regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> Module {
             for (f, fdata) in module.ctx.functions.items() {
-                self.build_func(f, fdata, regmap);
+                self.build_func(f, fdata, regmap, vreg_meta);
             }
+            println!("regmap {{");
+            for (k, v) in regmap {
+                println!("  {}.{} : {v:?}", k.1.unintern(), k.2);
+            }
+            println!("}}");
             self
         }
 
@@ -727,6 +746,7 @@ pub mod preprocessed {
 
             fdata: &super::ILFunctionData,
             regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) {
             let mut params = vec![];
             for (t, p) in fdata
@@ -747,7 +767,7 @@ pub mod preprocessed {
             let mut checked_blocks = Vec::with_capacity(fdata.blocks.len());
             for block_id in topdown_cfg {
                 let block_data = fdata.find_block(block_id.label());
-                let checked_block = self.build_block(f, block_data, regmap);
+                let checked_block = self.build_block(f, block_data, regmap, vreg_meta);
                 checked_blocks.push(checked_block);
             }
             let new_fdata = FunctionData {
@@ -767,23 +787,24 @@ pub mod preprocessed {
             f: ILFunction,
             b: &super::ILBlockData,
             regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> Block {
-            let mut items = vec![];
+            let mut items = Vec::with_capacity(b.items.len());
             for item in &b.items {
-                items.push(self.build_item(f, item, regmap));
+                items.push(self.build_item(f, item, regmap, vreg_meta));
             }
 
-            let phis = self.build_phis(f, b, regmap);
+            let phis = self.build_phis(f, b, regmap, vreg_meta);
             let terminator = match b.terminator {
                 super::ILTerminator::Halt => Terminator::Hlt,
                 super::ILTerminator::Jmp(string_key) => Terminator::Jmp(f, string_key),
                 super::ILTerminator::Jnz(cond, taken, not_taken) => {
-                    let cond = self.build_operand(f, cond, regmap);
+                    let cond = self.build_operand(f, cond, regmap, vreg_meta);
                     Terminator::Jnz(cond, taken, not_taken)
                 }
                 super::ILTerminator::Return => Terminator::Ret,
                 super::ILTerminator::ReturnVal(op) => {
-                    let op = self.build_operand(f, op, regmap);
+                    let op = self.build_operand(f, op, regmap, vreg_meta);
                     Terminator::RetVal(op)
                 }
                 super::ILTerminator::FallThrough => unreachable!("block:\n{b:?}"),
@@ -801,19 +822,19 @@ pub mod preprocessed {
             f: ILFunction,
             b: &super::ILBlockData,
             regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> Vec<PhiNode> {
             let mut phis = vec![];
             for p in &b.phis {
-                let vreg = fresh_virtual_reg();
+                let assignee = fresh_virtual_reg();
                 let incoming = p
                     .incoming
                     .iter()
-                    .map(|(label, value)| (*label, self.build_operand(f, *value, regmap)))
+                    .map(|(label, value)| {
+                        (*label, self.build_operand(f, *value, regmap, vreg_meta))
+                    })
                     .collect();
-                phis.push(PhiNode {
-                    assignee: vreg,
-                    incoming,
-                })
+                phis.push(PhiNode { assignee, incoming })
             }
             phis
         }
@@ -823,12 +844,16 @@ pub mod preprocessed {
             f: ILFunction,
             op: super::ILOperand,
             regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> Operand {
-            dbg!(&op);
+            // dbg!(&op);
+
             match op {
                 super::ILOperand::Temp(iltemp) => {
-                    let unique = iltemp.as_unique(f).unwrap();
-                    let vreg = regmap[&unique];
+                    let unique = iltemp.as_unique(f).unwrap_or_else(|_| {
+                        panic!("unknown temp `{}` of {iltemp:?}", iltemp.name().unintern())
+                    });
+                    let vreg = self.get_vreg_of(unique, regmap);
                     Operand::Vreg(vreg)
                 }
                 super::ILOperand::Global(string_key) => Operand::Global(string_key),
@@ -843,6 +868,7 @@ pub mod preprocessed {
             f: ILFunction,
             item: &super::ILBlockItem,
             regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> BlockItem {
             match item {
                 super::ILBlockItem::Call(ilcall) => BlockItem::Call {
@@ -850,16 +876,15 @@ pub mod preprocessed {
                     args: ilcall
                         .args
                         .iter()
-                        .map(|(t, a)| (*t, self.build_operand(f, *a, regmap)))
+                        .map(|(t, a)| (*t, self.build_operand(f, *a, regmap, vreg_meta)))
                         .collect(),
                 },
-                super::ILBlockItem::AssignInstr(iltemp, _iltype, ilinstruction) => {
-                    let fresh = fresh_virtual_reg();
-                    let assignee = iltemp.as_unique(f).unwrap();
-                    regmap.insert(assignee, fresh);
+                super::ILBlockItem::AssignInstr(temp_assignee, _iltype, ilinstruction) => {
+                    let unique = temp_assignee.as_unique(f).unwrap();
+                    let assignee = self.get_vreg_of(unique, regmap);
                     BlockItem::Assign {
-                        assignee: fresh,
-                        instr: self.build_instruction(f, *ilinstruction, regmap),
+                        assignee,
+                        instr: self.build_instruction(f, *ilinstruction, regmap, vreg_meta),
                     }
                 }
                 super::ILBlockItem::Store {
@@ -867,9 +892,9 @@ pub mod preprocessed {
                     value,
                     address,
                 } => BlockItem::Store {
-                    value: self.build_operand(f, *value, regmap),
+                    value: self.build_operand(f, *value, regmap, vreg_meta),
                     as_typ: *as_type,
-                    addr: self.build_operand(f, *address, regmap),
+                    addr: self.build_operand(f, *address, regmap, vreg_meta),
                 },
             }
         }
@@ -883,25 +908,33 @@ pub mod preprocessed {
             f: ILFunction,
             ilinstruction: super::ILInstruction,
             regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
+            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
         ) -> Instruction {
             match ilinstruction {
-                super::ILInstruction::Load(_ilabityp, op) => {
-                    let op = self.build_operand(f, op, regmap);
-                    Instruction::Load(op)
+                super::ILInstruction::Load(typ, op) => {
+                    let op = self.build_operand(f, op, regmap, vreg_meta);
+                    Instruction::Load(typ, op)
                 }
                 super::ILInstruction::Immi64(n) => Instruction::Copy(Operand::ConstInt(n)),
                 super::ILInstruction::Immf64(f) => Instruction::Copy(Operand::ConstDouble(f)),
-                super::ILInstruction::Copy(iloperand) => {
-                    let op = self.build_operand(f, iloperand, regmap);
+                super::ILInstruction::Copy(op) => {
+                    let op = self.build_operand(f, op, regmap, vreg_meta);
                     Instruction::Copy(op)
                 }
                 super::ILInstruction::Cmp(cmp_op, _iltype, lhs, rhs) => {
-                    let lhs = self.build_operand(f, lhs, regmap);
-                    let rhs = self.build_operand(f, rhs, regmap);
+                    let lhs = self.build_operand(f, lhs, regmap, vreg_meta);
+                    let rhs = self.build_operand(f, rhs, regmap, vreg_meta);
                     Instruction::Cmp(cmp_op, lhs, rhs)
                 }
-                super::ILInstruction::Binop(bin_op, iloperand, iloperand1) => todo!(),
-                super::ILInstruction::Unop(un_op, iloperand) => todo!(),
+                super::ILInstruction::Binop(bin_op, lhs, rhs) => {
+                    let lhs = self.build_operand(f, lhs, regmap, vreg_meta);
+                    let rhs = self.build_operand(f, rhs, regmap, vreg_meta);
+                    Instruction::Binop(bin_op, lhs, rhs)
+                }
+                super::ILInstruction::Unop(un_op, arg) => {
+                    let arg = self.build_operand(f, arg, regmap, vreg_meta);
+                    Instruction::UnOp(un_op, arg)
+                }
             }
         }
     }
@@ -918,7 +951,7 @@ pub mod preprocessed {
     };
 
     pub struct Module {
-        functions: KeyVec<ILFunction, FunctionData>,
+        pub(crate) functions: KeyVec<ILFunction, FunctionData>,
         globals: KeyVec<ILGlobal, DataDefinition>,
         vreg_types: HashMap<VirtualRegister, ILType>,
         cfg: ControlFlowGraph,
@@ -933,7 +966,6 @@ pub mod preprocessed {
         pub(crate) blocks: Vec<Block>,
         pub(crate) entry_idx: u32,
     }
-    pub struct Signature {}
 
     #[derive(PartialEq, Eq, Hash, Debug, Clone)]
     pub struct Block {
@@ -969,11 +1001,76 @@ pub mod preprocessed {
         },
     }
 
-    #[derive(PartialEq, Eq, Hash, Debug, Clone)]
+    #[derive(PartialEq, Eq, Hash, Debug, Clone, Copy)]
     pub enum Instruction {
         Copy(Operand),
-        Load(Operand),
+        Load(ILABITyp, Operand),
+        /// calculate `(base + (scaled_index * sizeof(typ)) + offset)`
+        ///
+        /// An array accesses `a[i]` is lowered into `base=a` `offset=0`, `scaled_index=i`
+        ///
+        /// A member access `s.m` in lowered into `base=&s`, `offset=<offset of member
+        /// m>`, `scaled_index=1`
+        ///
+        /// The result is a pointer (aka the result has type `mem`)
+        GetMemberAddr {
+            typ: ILABITyp,
+            base_addr: Operand,
+            index: Operand,
+            member_offset: Operand,
+        },
+
+        /// deference the address at `base + (index * sizeof(typ))`
+        ///
+        /// when the index is a constant, this is lowered into
+        /// ```asm
+        /// load res, [base, <sizeof(typ) * index>]
+        /// ```
+        ///
+        /// otherwise:
+        /// ```asm
+        /// imm size, <sizeof(typ)>
+        /// mul addr, index, size
+        /// ldr res, [base, addr]
+        /// ```
+        LoadIndexed {
+            typ: ILABITyp,
+            base_addr: Operand,
+            index: Operand,
+        },
         Cmp(super::CmpOp, Operand, Operand),
+        Binop(super::BinOp, Operand, Operand),
+        UnOp(super::UnOp, Operand),
+    }
+
+    impl Instruction {
+        /// calculate the address of `struct.member`
+        pub const fn calc_member_addr(
+            typ: ILABITyp,
+            base_addr: Operand,
+            member_offset: Operand,
+        ) -> Instruction {
+            Instruction::GetMemberAddr {
+                typ,
+                base_addr,
+                index: Operand::ConstInt(0),
+                member_offset,
+            }
+        }
+        /// calculate the adress of `structs[index].member`
+        pub const fn calc_indexed_member_addr(
+            typ: ILABITyp,
+            base_addr: Operand,
+            index: Operand,
+            member_offset: Operand,
+        ) -> Instruction {
+            Instruction::GetMemberAddr {
+                typ,
+                base_addr,
+                index,
+                member_offset,
+            }
+        }
     }
 
     #[derive(PartialEq, Eq, Hash, Debug, Clone, Copy)]

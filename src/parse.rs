@@ -813,10 +813,10 @@ impl Parser {
         tok_seq!(self; rst restore; TokenKind::CurlyOpen);
         let (layout, items) = self.parse_datadef_items()?;
         tok_seq!(self; rst restore; TokenKind::CurlyClose);
-
+        let layout_key = self.tables.layouts.get_key(layout);
         let data = ILDataDefinition {
             linkage,
-            layout,
+            layout: layout_key,
             align,
             name,
             items: items.into_boxed_slice(),
@@ -1286,21 +1286,21 @@ impl Parser {
             "xor" => {
                 parse_instr_operands!(bin BinOp::Xor )
             }
-            "loadb" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_I8())),
-            "loadsb" => parse_instr_operands!(load ILABITyp::signed(self.tables.get_type_I8())),
-            "loadub" => parse_instr_operands!(load ILABITyp::unsigned(self.tables.get_type_I8())),
+            "loadb" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::I8)),
+            "loadsb" => parse_instr_operands!(load ILABITyp::signed(ILType::I64)),
+            "loadub" => parse_instr_operands!(load ILABITyp::unsigned(ILType::I8)),
 
-            "loadh" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_I16())),
-            "loadsh" => parse_instr_operands!(load ILABITyp::signed(self.tables.get_type_I16())),
-            "loaduh" => parse_instr_operands!(load ILABITyp::unsigned(self.tables.get_type_I16())),
+            "loadh" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::I16)),
+            "loadsh" => parse_instr_operands!(load ILABITyp::signed(ILType::I16)),
+            "loaduh" => parse_instr_operands!(load ILABITyp::unsigned(ILType::I16)),
 
-            "loadw" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_I32())),
-            "loadsw" => parse_instr_operands!(load ILABITyp::signed(self.tables.get_type_I32())),
-            "loaduw" => parse_instr_operands!(load ILABITyp::unsigned(self.tables.get_type_I32())),
+            "loadw" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::I32)),
+            "loadsw" => parse_instr_operands!(load ILABITyp::signed(ILType::I32)),
+            "loaduw" => parse_instr_operands!(load ILABITyp::unsigned(ILType::I32)),
 
-            "loadl" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_I64())),
-            "loads" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_F32())),
-            "loadd" => parse_instr_operands!(load ILABITyp::nonsigned(self.tables.get_type_F64())),
+            "loadl" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::I64)),
+            "loads" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::F32)),
+            "loadd" => parse_instr_operands!(load ILABITyp::nonsigned(ILType::F64)),
             "alloc4" => {
                 parse_instr_operands!(un UnOp::Alloc4 )
             }
@@ -1311,35 +1311,35 @@ impl Parser {
                 parse_instr_operands!(un UnOp::Alloc16 )
             }
             "extsw" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(self.tables.get_type_I32())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(ILType::I32)))
             }
             "extuw" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(self.tables.get_type_I32())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(ILType::I32)))
             }
             "extsh" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(self.tables.get_type_I16())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(ILType::I16)))
             }
             "extuh" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(self.tables.get_type_I16())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(ILType::I16)))
             }
             "extsb" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(self.tables.get_type_I8())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::signed(ILType::I8)))
             }
             "extub" => {
-                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(self.tables.get_type_I8())))
+                parse_instr_operands!(un UnOp::Ext(ILABITyp::unsigned(ILType::I8)))
             }
 
             "swtof" => {
-                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::signed(self.tables.get_type_I32())))
+                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::signed(ILType::I32)))
             }
             "uwtof" => {
-                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::unsigned(self.tables.get_type_I32())))
+                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::unsigned(ILType::I32)))
             }
             "sltof" => {
-                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::signed(self.tables.get_type_I64())))
+                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::signed(ILType::I64)))
             }
             "ultof" => {
-                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::unsigned(self.tables.get_type_I64())))
+                parse_instr_operands!(un UnOp::ToFloat(ILABITyp::unsigned(ILType::I64)))
             }
 
             "exts" => {

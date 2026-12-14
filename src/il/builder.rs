@@ -112,8 +112,9 @@ impl<'module> ILGlobalDataBuilder<'module> {
         self
     }
     pub fn finish_global(self) -> StringKey {
+        let layout_key = self.module.ctx.layouts.get_key(self.layout.unwrap());
         let data = ILDataDefinition {
-            layout: self.layout.unwrap(),
+            layout: layout_key,
             name: self.name.unwrap(),
             align: self.align,
             items: self
@@ -582,7 +583,7 @@ impl<'a, 'thisbuilder> ILInstructionBuilder<'a, 'thisbuilder, MissingValue> {
 /// use librqbe::il::builder::*;
 /// let mut module_builder = librqbe::il::builder::ILModuleBuilder::start();
 /// let ti8 = librqbe::il::ILType::I8;
-/// let abiti8 = librqbe::il::ILAbiTyp::nonsigned(ti8);
+/// let abiti8 = librqbe::il::ILABITyp::nonsigned(ti8);
 /// let builder = &mut module_builder;
 ///
 /// use librqbe::builder_dsl;
