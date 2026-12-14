@@ -7,7 +7,6 @@ use crate::{
     target::CompilationTarget,
     visit,
 };
-use rayon::prelude::*;
 
 pub type UniqueTemp = (ILFunction, StringKey, u32);
 
@@ -204,7 +203,7 @@ impl<'m> TypeCheck<'m> {
             crate::il::ILBlockItem::AssignInstr(iltemp, iltype, ilinstruction) => {
                 let assignee = self.temp_check_ssa(func, *iltemp, err_sink)?;
                 self.binding_types.insert(assignee, *iltype);
-                self.check_instruction(func, assignee, *ilinstruction, err_sink);
+                self.check_instruction(func, assignee, *ilinstruction, err_sink)?;
             }
             crate::il::ILBlockItem::Store {
                 as_type,

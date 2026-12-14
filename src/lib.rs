@@ -12,6 +12,7 @@ pub mod typecheck;
 mod util;
 pub(crate) mod visit;
 use keyvec::internkey;
+pub mod codegen;
 
 pub mod intern {
     type Table = KeySet<StringKey, Box<str>>;
@@ -49,5 +50,3 @@ pub mod intern {
         STRINTERN.write().expect("strinterner.write fail")
     }
 }
-
-mod codegen;

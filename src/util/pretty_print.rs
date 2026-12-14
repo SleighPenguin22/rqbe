@@ -121,7 +121,7 @@ impl DisplayModuleItem for ILDataDefinition {
         let name = crate::intern::unintern_boxstr(self.name);
         format!(
             "${name} : {} = {:?}\n",
-            self.layout.display_module_item(ctx),
+            ctx.layouts[self.layout].display_module_item(ctx),
             self.items
         )
     }
