@@ -1,17 +1,19 @@
+#[derive(PartialEq, Eq, Clone)]
 pub struct CompilationTarget {
     triple: target_lexicon::Triple,
     endianness: target_lexicon::Endianness,
     c_type_sizes: target_lexicon::CDataModel,
 }
+
+impl std::fmt::Debug for CompilationTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.triple.fmt(f)
+    }
+}
+
 use thiserror::Error;
 
-use crate::il::{self, ILModule, ILType};
-
-// target_lexicon::triple does not implement Copy because there might be
-// a CustomVendor which holds a String,
-// This is quite a rare case, and EVERY other field is Copy.
-//
-// As such, we clone the Triple eagerly as in most cases, the Clone is acutally a Copy
+use crate::il::{self, ILType};
 
 pub trait ToTargetEndianBytes<const WIDTH: usize>: Copy + Sized {
     fn to_target_endian_bytes(self, target: &CompilationTarget) -> [u8; WIDTH];
@@ -107,17 +109,6 @@ impl CompilationTarget {
             }
             target_lexicon::PointerWidth::U32 => target_lexicon::Size::U32,
             target_lexicon::PointerWidth::U64 => target_lexicon::Size::U64,
-        }
-    }
-
-    fn pointer_width_is_64(&self) -> bool {
-        let w = self.pointer_width();
-        match w {
-            target_lexicon::PointerWidth::U16 => {
-                unimplemented!("rQBE does not support 16 bit arches")
-            }
-            target_lexicon::PointerWidth::U32 => false,
-            target_lexicon::PointerWidth::U64 => true,
         }
     }
 

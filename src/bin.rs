@@ -1,12 +1,24 @@
+use std::error::Error;
 use std::fs::read_to_string;
-use std::sync::Mutex;
-use std::{error::Error, sync::Arc};
+use std::sync::{Arc, Mutex};
 
 use librqbe::ssaify::{ControlFlowGraph, PhiNodeInsertion};
 use librqbe::target::CompilationTarget;
 use log::error;
 
-static LOCK_STDOUT: Mutex<()> = Mutex::new(());
+macro_rules! recast_boxdyn_err {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(err) => {
+                error!("{err}");
+                return Err(err);
+            }
+        }
+    };
+}
+
+static _LOCK_STDOUT: Mutex<()> = Mutex::new(());
 
 fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn Error + Send>> {
     let s = read_to_string(path).expect("could not read file");
@@ -65,9 +77,12 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
     }
 
     let checked = librqbe::il::preprocessed::Module::build_module(module, phi_inserter.cfg);
-    let mut codegen = librqbe::codegen::select_backend(Arc::clone(&target));
-    let asm = codegen.emit_module(checked, librqbe::codegen::AssemblyDebugLevel::TraceModule);
-    println!("asm:\n{}", asm.buffer());
+
+    let backend = librqbe::codegen::select_backend(Arc::clone(&target))
+        .map_err(|target| Box::new(QBEDriverError::UnsupportedTarget(target)));
+    let mut backend = recast_boxdyn_err!(backend);
+    let asm = backend.emit(checked, librqbe::codegen::AssemblyDebugLevel::TraceModule);
+    println!("asm:\n{}", asm);
 
     Ok(())
 }
@@ -76,14 +91,16 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
 enum QBEDriverError {
     #[error("type error:\n{0}")]
     TypeCheckError(#[from] librqbe::typecheck::TypeCheckError),
-    #[error("missing input files")]
+    #[error("missing input file")]
     MissingInputFiles,
+    #[error("unsupported backend {0:?}")]
+    UnsupportedTarget(Arc<CompilationTarget>),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     simplelog::SimpleLogger::init(log::LevelFilter::Error, simplelog::Config::default()).unwrap();
-    let target = std::sync::Arc::new(CompilationTarget::host());
+    let target = Arc::new(CompilationTarget::host());
 
     // std::thread::scope(|s| {
     //     let mut handles = Vec::with_capacity(args.len());
@@ -103,13 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("launchgin rQBE for target triple {}", target.triple());
     for path in &args {
-        match thread_work(path, Arc::clone(&target)) {
-            Ok(it) => it,
-            Err(err) => {
-                error!("{err}");
-                return Err(err);
-            }
-        };
+        recast_boxdyn_err!(thread_work(path, Arc::clone(&target)))
     }
 
     Ok(())
