@@ -1,12 +1,29 @@
+use std::cell::Cell;
 use std::error::Error;
 use std::fs::read_to_string;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
+use clap::Parser;
+use librqbe::codegen::AssemblyDebugLevel;
 use librqbe::ssaify::{ControlFlowGraph, PhiNodeInsertion};
 use librqbe::target::CompilationTarget;
-use log::error;
+use log::{LevelFilter, error, info};
+
+type DynResult<T> = Result<T, Box<dyn Error>>;
 
 macro_rules! recast_boxdyn_err {
+    (file $infile:expr, $e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(err) => {
+                error!("error in {}:\n{err}", $infile.display());
+                return Err(err);
+            }
+        }
+    };
     ($e:expr) => {
         match $e {
             Ok(v) => v,
@@ -17,28 +34,99 @@ macro_rules! recast_boxdyn_err {
         }
     };
 }
+#[derive(clap::Parser)]
+#[command(name = "rQBE")]
+#[command(version = "0.1")]
+#[command(
+    about = "The QBE compiler backend",
+    long_about = "compile a file containing QBE IL into assembly"
+)]
+#[derive(Debug)]
+struct Cli {
+    infiles: Vec<PathBuf>,
+    #[clap(short = 'o')]
+    outfile: Option<PathBuf>,
+    #[clap(long = "dbginfo", default_value = "none")]
+    dbginfo: AssemblyDebugLevel,
+
+    #[clap(short = 'd',action = clap::ArgAction::Count, help = "logging verbosity")]
+    logging_verbosity: u8,
+}
+
+impl Cli {
+    fn outfile(&self) -> PathBuf {
+        self.outfile
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("out.s"))
+    }
+
+    fn infiles(&self) -> &[PathBuf] {
+        &self.infiles
+    }
+
+    fn logging_verbosity(&self) -> LevelFilter {
+        let mut start = LevelFilter::Off;
+        for _ in 0..self.logging_verbosity {
+            start = start.increment_severity();
+        }
+        start
+    }
+
+    fn is_batch_mode(&self) -> bool {
+        self.infiles.len() > 1
+    }
+    fn outfile_for(&self, infile: &Path) -> PathBuf {
+        if self.is_batch_mode() {
+            let mut buf = infile.to_path_buf();
+            buf.add_extension("s");
+            buf
+        } else {
+            self.outfile()
+        }
+    }
+    fn create_outfile(&self, infile: &Path) -> std::io::Result<std::fs::File> {
+        let name = self.outfile_for(infile);
+        let f = std::fs::File::create(name);
+        match f {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                return Err(err);
+            }
+        }
+    }
+}
 
 static _LOCK_STDOUT: Mutex<()> = Mutex::new(());
 
-fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn Error + Send>> {
-    let s = read_to_string(path).expect("could not read file");
+fn thread_work(
+    ticker_number: usize,
+    cli: &Cli,
+    path: &Path,
+    target: Arc<CompilationTarget>,
+) -> Result<(), Box<dyn Error + Send>> {
+    let outfile = cli.outfile_for(path);
+    let s = read_to_string(path).map_err(QBEDriverError::from_io)?;
     let p = librqbe::parse::Parser::new(&s, Arc::clone(&target));
+
     let mut module = match p.parse_module() {
         Ok(it) => it,
         Err(err @ librqbe::parse::ParseError::UnexpectedToken(t)) => {
-            error!("\n{}\n{err}", t.span.view_lines_around(&s, 5));
-            return Err(Box::new(err));
+            error!(
+                "parse error in {}:\n{}",
+                path.display(),
+                t.span.view_lines_around(&s, 5)
+            );
+            return Err(QBEDriverError::parse_error(err));
         }
         Err(err) => {
-            error!("{err}");
-            return Err(Box::new(err));
+            return Err(QBEDriverError::parse_error(err));
         }
     };
     let cfg = match ControlFlowGraph::build(&module) {
         Ok(it) => it,
         Err(err) => {
-            error!("{err}\n{}", module.display_module());
-            return Err(Box::new(err));
+            return Err(QBEDriverError::invalid_temp_usage(err));
         }
     };
     let pretty_cfg = cfg.dump_cfg_dot(module.ctx());
@@ -69,25 +157,36 @@ fn thread_work(path: &str, target: Arc<CompilationTarget>) -> Result<(), Box<dyn
     if let Err(efirst) = check {
         let efirst = efirst.clone();
         if errs.len() > 1 {
+            error!("multiple type errors encountered:");
             for e in errs {
                 error!("{e}");
             }
         }
-        return Err(Box::new(efirst));
+        return Err(QBEDriverError::type_check_error(efirst));
     }
 
     let checked = librqbe::il::preprocessed::Module::build_module(module, phi_inserter.cfg);
 
-    let backend = librqbe::codegen::select_backend(Arc::clone(&target))
-        .map_err(|target| Box::new(QBEDriverError::UnsupportedTarget(target)));
-    let mut backend = recast_boxdyn_err!(backend);
+    let mut backend = librqbe::codegen::select_backend(Arc::clone(&target))
+        .map_err(QBEDriverError::unsupported_target)?;
     let asm = backend.emit(checked, librqbe::codegen::AssemblyDebugLevel::TraceModule);
     println!("asm:\n{}", asm);
 
+    info!(
+        "{}: writing assembly to {}",
+        path.display(),
+        outfile.display()
+    );
+    let mut outfile = cli.create_outfile(path).map_err(QBEDriverError::from_io)?;
+    outfile
+        .write_all(asm.as_bytes())
+        .map_err(QBEDriverError::from_io)?;
+
+    info!("{}: done!", path.display());
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 enum QBEDriverError {
     #[error("type error:\n{0}")]
     TypeCheckError(#[from] librqbe::typecheck::TypeCheckError),
@@ -95,12 +194,50 @@ enum QBEDriverError {
     MissingInputFiles,
     #[error("unsupported backend {0:?}")]
     UnsupportedTarget(Arc<CompilationTarget>),
+    #[error("cannot run batch mode when an output filename is provided")]
+    InvalidBatchModeUsage,
+    #[error("{0}")]
+    IO(#[from] std::io::Error),
+    #[error("{0}")]
+    InvalidUse(#[from] librqbe::ssaify::TempUsageError),
+    #[error("{0}")]
+    ParseError(#[from] librqbe::parse::ParseError),
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    simplelog::SimpleLogger::init(log::LevelFilter::Error, simplelog::Config::default()).unwrap();
+impl QBEDriverError {
+    pub fn from_io(err: std::io::Error) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::IO(err))
+    }
+    pub fn missing_input_files() -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::MissingInputFiles).dynify()
+    }
+    pub fn unsupported_target(t: Arc<CompilationTarget>) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::UnsupportedTarget(t))
+    }
+    pub fn invalid_batch_mode_usage() -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::InvalidBatchModeUsage)
+    }
+    pub fn type_check_error(err: librqbe::typecheck::TypeCheckError) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::TypeCheckError(err))
+    }
+    pub fn invalid_temp_usage(err: librqbe::ssaify::TempUsageError) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::InvalidUse(err)).dynify()
+    }
+    pub fn parse_error(err: librqbe::parse::ParseError) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::ParseError(err)).dynify()
+    }
+    pub fn dynify(self: Box<Self>) -> Box<dyn Error + Send> {
+        self
+    }
+}
+
+fn main_driver() -> Result<(), Box<dyn Error>> {
+    let cli = Cli::parse();
+
+    simplelog::SimpleLogger::init(cli.logging_verbosity(), simplelog::Config::default()).unwrap();
     let target = Arc::new(CompilationTarget::host());
+
+    dbg!(&cli);
 
     // std::thread::scope(|s| {
     //     let mut handles = Vec::with_capacity(args.len());
@@ -115,13 +252,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     //         }
     //     }
     // });
-    if args.is_empty() {
+    if cli.infiles.is_empty() {
         return Err(Box::new(QBEDriverError::MissingInputFiles));
     }
+    if cli.is_batch_mode() && cli.outfile.is_some() {
+        return Err(Box::new(QBEDriverError::InvalidBatchModeUsage));
+    }
+
     println!("launchgin rQBE for target triple {}", target.triple());
-    for path in &args {
-        recast_boxdyn_err!(thread_work(path, Arc::clone(&target)))
+    for (i, path) in cli.infiles.iter().enumerate() {
+        recast_boxdyn_err!(thread_work(i, &cli, path, Arc::clone(&target)))
     }
 
     Ok(())
+}
+
+fn main() {
+    match main_driver() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(1)
+        }
+    }
 }
