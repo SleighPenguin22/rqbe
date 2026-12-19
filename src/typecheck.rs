@@ -8,7 +8,20 @@ use crate::{
     visit,
 };
 
-pub type UniqueTemp = (ILFunction, StringKey, u32);
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash)]
+pub struct UniqueTemp(ILFunction, StringKey, u32);
+
+impl UniqueTemp {
+    pub const fn func(self) -> ILFunction {
+        self.0
+    }
+    pub const fn name(self) -> StringKey {
+        self.1
+    }
+    pub const fn number(self) -> u32 {
+        self.2
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TypeCheckError {
@@ -252,7 +265,7 @@ impl<'m> TypeCheck<'m> {
         match self.binding_types.get(&temp) {
             Some(t) => *t,
             None => {
-                let (f, t, n) = temp;
+                let UniqueTemp(f, t, n) = temp;
                 let fname = self.ctx.get_func_name(f);
                 panic!(
                     "unique temp {}::{}.{} not bound",
@@ -529,7 +542,7 @@ impl<'m> TypeCheck<'m> {
     fn check_instruction<'e>(
         &self,
         func: ILFunction,
-        assignee: (ILFunction, StringKey, u32),
+        assignee: UniqueTemp,
         ilinstruction: crate::il::ILInstruction,
         err_sink: &'e mut Vec<TypeCheckError>,
     ) -> Result<(), &'e TypeCheckError> {
@@ -602,7 +615,7 @@ impl ILTemp {
     pub(crate) fn as_unique(self, in_func: ILFunction) -> Result<UniqueTemp, StringKey> {
         match self {
             ILTemp::NonSSA(string_key) => Err(string_key),
-            ILTemp::SSA(string_key, num) => Ok((in_func, string_key, num)),
+            ILTemp::SSA(string_key, num) => Ok(UniqueTemp(in_func, string_key, num)),
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::il;
 use crate::il::preprocessed::VirtualRegister;
 use crate::target::CompilationTarget;
 
-#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Default, clap::ValueEnum)]
 pub enum AssemblyDebugLevel {
     None,
     #[default]

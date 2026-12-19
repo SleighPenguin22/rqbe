@@ -306,6 +306,10 @@ impl ILABITyp {
     pub fn nonsigned(base: ILType) -> Self {
         Self { base, sign: None }
     }
+
+    pub const fn base(&self) -> ILType {
+        self.base
+    }
 }
 
 /// An instruction that assign to a temporary.
@@ -702,12 +706,12 @@ pub mod preprocessed {
         LocalVar(StringKey),
         Temporary,
     }
+    type RegMeta = IndexMap<VirtualRegister, VirtualRegisterMetaData>;
+
+    type RegMap = BTreeMap<UniqueTemp, VirtualRegister>;
+
     impl Module {
-        fn get_vreg_of(
-            &self,
-            unique: UniqueTemp,
-            regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
-        ) -> VirtualRegister {
+        fn get_vreg_of(&self, unique: UniqueTemp, regmap: &mut RegMap) -> VirtualRegister {
             *regmap.entry(unique).or_insert_with(fresh_virtual_reg)
         }
 
@@ -718,23 +722,23 @@ pub mod preprocessed {
                 vreg_types: HashMap::new(),
                 cfg,
             };
-            let mut regmap = HashMap::new();
-            let mut vreg_meta = HashMap::new();
+            let mut regmap = BTreeMap::new();
+            let mut vreg_meta = IndexMap::new();
             s.build(module, &mut regmap, &mut vreg_meta)
         }
 
         fn build(
             mut self,
             module: super::ILModule,
-            regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> Module {
             for (f, fdata) in module.ctx.functions.items() {
                 self.build_func(f, fdata, regmap, vreg_meta);
             }
             println!("regmap {{");
             for (k, v) in regmap {
-                println!("  {}.{} : {v:?}", k.1.unintern(), k.2);
+                println!("  {}.{} : {v:?}", k.name().unintern(), k.number());
             }
             println!("}}");
             self
@@ -745,8 +749,8 @@ pub mod preprocessed {
             f: ILFunction,
 
             fdata: &super::ILFunctionData,
-            regmap: &mut HashMap<UniqueTemp, VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) {
             let mut params = vec![];
             for (t, p) in fdata
@@ -786,8 +790,8 @@ pub mod preprocessed {
             &self,
             f: ILFunction,
             b: &super::ILBlockData,
-            regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> Block {
             let mut items = Vec::with_capacity(b.items.len());
             for item in &b.items {
@@ -821,8 +825,8 @@ pub mod preprocessed {
             &self,
             f: ILFunction,
             b: &super::ILBlockData,
-            regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> Vec<PhiNode> {
             let mut phis = vec![];
             for p in &b.phis {
@@ -843,8 +847,8 @@ pub mod preprocessed {
             &self,
             f: ILFunction,
             op: super::ILOperand,
-            regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> Operand {
             // dbg!(&op);
 
@@ -867,8 +871,8 @@ pub mod preprocessed {
             &self,
             f: ILFunction,
             item: &super::ILBlockItem,
-            regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> BlockItem {
             match item {
                 super::ILBlockItem::Call(ilcall) => BlockItem::Call {
@@ -907,8 +911,8 @@ pub mod preprocessed {
             &self,
             f: ILFunction,
             ilinstruction: super::ILInstruction,
-            regmap: &mut HashMap<(ILFunction, StringKey, u32), VirtualRegister>,
-            vreg_meta: &mut HashMap<VirtualRegister, VirtualRegisterMetaData>,
+            regmap: &mut RegMap,
+            vreg_meta: &mut RegMeta,
         ) -> Instruction {
             match ilinstruction {
                 super::ILInstruction::Load(typ, op) => {
@@ -939,8 +943,12 @@ pub mod preprocessed {
         }
     }
 
-    use std::{collections::HashMap, sync::atomic::AtomicU32};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::atomic::AtomicU32,
+    };
 
+    use indexmap::IndexMap;
     use keyvec::{KeyVec, internkey};
 
     use crate::{

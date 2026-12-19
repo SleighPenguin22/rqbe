@@ -1,6 +1,9 @@
-#![allow(unused)]
+#![allow(unused_variables)]
+#![allow(dead_code)]
 
 use std::{collections::HashMap, sync::Arc};
+
+use indexmap::IndexMap;
 
 use crate::{
     StringKey,
@@ -19,8 +22,6 @@ impl AssemblyOutput<Arm64Asm> {
 }
 
 use super::LinuxSystemVABI;
-
-pub struct Arm64Assembly {}
 
 pub enum Arm64Asm {
     MovReg {
@@ -94,6 +95,8 @@ pub enum Arm64Asm {
     },
     Call(StringKey),
     Ret,
+
+    Cbnz(Register, StringKey),
 }
 
 impl std::fmt::Display for Arm64Asm {
@@ -109,7 +112,7 @@ impl std::fmt::Display for Arm64Asm {
                     "mov {reg}, #{b0}\n\
                     movk {reg}, #{b1}, lsl #16\n\
                     movk {reg}, #{b2}, lsl #32\n\
-                    movk {reg}, #{b3}, lsl #48\n"
+                    movk {reg}, #{b3}, lsl #48"
                 )
             }
             Arm64Asm::Mov32 { dest: reg, n } => {
@@ -117,14 +120,14 @@ impl std::fmt::Display for Arm64Asm {
                 write!(
                     f,
                     "mov {reg}, #{b0}\n\
-                    movk {reg}, #{b1}, lsl #16\n"
+                    movk {reg}, #{b1}, lsl #16"
                 )
             }
             Arm64Asm::Mov16 { dest: reg, n } => {
-                write!(f, "mov {reg}, #{n}\n")
+                write!(f, "mov {reg}, #{n}")
             }
             Arm64Asm::Mov8 { dest: reg, n } => {
-                write!(f, "mov {reg}, #{}\n", n % u8::MAX)
+                write!(f, "mov {reg}, #{}", n)
             }
             Arm64Asm::StrReg { src, addr } => {
                 if addr.is_stack() {
@@ -150,9 +153,9 @@ impl std::fmt::Display for Arm64Asm {
             }
             Arm64Asm::LoadReg { dest, addr: src } => {
                 if src.is_stack() {
-                    write!(f, "str {dest}, {src}")
+                    write!(f, "ldr {dest}, {src}")
                 } else {
-                    write!(f, "str {dest}, [{src}]")
+                    write!(f, "ldr {dest}, [{src}]")
                 }
             }
             Arm64Asm::LoadSymbol { dest, globsymb } => {
@@ -177,10 +180,10 @@ impl std::fmt::Display for Arm64Asm {
                 write!(f, "{opcode} {dest}, {lhs}, {rhs}")
             }
             Arm64Asm::GlobalLabel(string_key) => {
-                write!(f, "{}:", string_key.unintern())
+                write!(f, ".globl {0}\n{0}:", string_key.unintern())
             }
             Arm64Asm::LocalLabel(string_key) => {
-                write!(f, ".L{}:", string_key.unintern())
+                write!(f, "{}:", string_key.unintern())
             }
             Arm64Asm::DebugLine(string_key) => {
                 let s = string_key.unintern();
@@ -231,6 +234,9 @@ impl std::fmt::Display for Arm64Asm {
                 write!(f, "bl {}", func_label.unintern())
             }
             Arm64Asm::Ret => f.write_str("ret"),
+            Arm64Asm::Cbnz(cond, label) => {
+                write!(f, "cbnz {cond}, {}", label.unintern())
+            }
         }
     }
 }
@@ -241,7 +247,7 @@ pub struct Arm64 {
     /// Currently, this only maps to [`Register::StackOffset`]'s.
     /// In a future update however, a register allocation pass will move (most of the)
     /// stack slots to physical registers.
-    regmap: HashMap<VirtualRegister, Register>,
+    regmap: IndexMap<VirtualRegister, Register>,
     /// We keep the target here, perhaps we can extract some useful SIMD related facts
     /// from the underlying type or something idk, it's not used at the moment.
     target: Arc<crate::target::CompilationTarget>,
@@ -377,7 +383,7 @@ impl LinuxSystemVABI for Arm64 {
 impl Arm64 {
     pub fn new(target: Arc<CompilationTarget>) -> Self {
         Self {
-            regmap: HashMap::new(),
+            regmap: IndexMap::new(),
             target,
             vreg_metadata: HashMap::new(),
         }
@@ -397,6 +403,7 @@ impl Arm64 {
             println!("skipping redundant mov");
             return;
         }
+        assembly.emit_comment(&format!(" ^gmov {dest} <- {src} (via {temp})"));
         let temp = self.fix_unstack_variable(assembly, src, temp);
         if dest.is_stack() {
             assembly.emit_instr(Arm64Asm::StrReg {
@@ -406,6 +413,7 @@ impl Arm64 {
         } else {
             assembly.emit_instr(Arm64Asm::MovReg { dest, n: temp });
         };
+        assembly.emit_comment(&format!(" !gmov {dest} <- {src} (via {temp})\n"));
     }
 
     fn load_effective_address(
@@ -419,7 +427,7 @@ impl Arm64 {
         member_offset: il::preprocessed::Operand,
         stack_offset_bytes: &mut u32,
     ) {
-        let sizeoftyp = ctx.size_bytes_of_type(typ.base);
+        let sizeoftyp = ctx.size_bytes_of_type(typ.base());
         match (base_addr, index, member_offset) {
             (
                 il::preprocessed::Operand::ConstInt(base_addr),
@@ -427,14 +435,6 @@ impl Arm64 {
                 il::preprocessed::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
-                // let effective_address = base_addr + index * (sizeoftyp as u64) +
-                // member_offset; emit_line!(
-                //     assembly,
-                //     "; lea:(base={base_addr}, sidx={sizeoftyp}*{index},
-                // ofs={member_offset})" );
-                // emit_line!(assembly, "; lea:addr={effective_address:x}");
-
-                // self.load_imm64(assembly, dest, effective_address);
             }
             (
                 il::preprocessed::Operand::Vreg(base),
@@ -442,16 +442,6 @@ impl Arm64 {
                 il::preprocessed::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
-                // let effective_offset = sizeoftyp as u64 * index + member_offset;
-                // let base_reg = self.devirtualize_abi_register(base, stack_offset_bytes,
-                // 8); emit_line!(
-                //     assembly,
-                //     "; lea:(base={base_reg}, sidx={sizeoftyp}*{index},
-                // ofs={member_offset})" );
-                // emit_line!(assembly, "; lea:eofs={effective_offset:x}");
-                // let ofs_reg = Self::TEMP_LITERAL_A;
-                // self.load_imm64(assembly, ofs_reg, effective_offset);
-                // emit_line!(assembly, "add {dest}, {base_reg}, {ofs_reg}");
             }
             (
                 il::preprocessed::Operand::Vreg(base),
@@ -459,42 +449,6 @@ impl Arm64 {
                 il::preprocessed::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
-                // let trob = Self::TEMP_REG_OPERAND_B;
-                // let tlit = Self::TEMP_LITERAL_A;
-                // /*
-                //     %trob =mem %idx
-                //     %tlit =l imm sizeof(typ)
-                //     %trob *= %tlit
-                //     %dest =l imm mofs
-                //     %dest += %trob
-                //     %trob =mem %base
-                //     %dest += %trob
-                // */
-
-                // // trob = index
-                // let index_reg = self.devirtualize_abi_register(index,
-                // stack_offset_bytes, 8); self.generic_mov(assembly, index_reg, trob,
-                // trob);
-
-                // let ofs_reg = Self::TEMP_LITERAL_A;
-
-                // // tlit = sizeof(typ)
-                // self.load_imm32(assembly, tlit, sizeoftyp);
-
-                // // trob = index * sizeof(typ)
-                // emit_line!(assembly, "mul {trob}, {trob}, {tlit} ; lea:idx*size");
-
-                // // dest = mofs
-                // self.load_imm64(assembly, dest, member_offset);
-                // // dest = mofs + index * sizeof(typ)
-                // emit_line!(assembly, "add {dest}, {dest}, {trob} ; lea:mofs+sidx");
-
-                // // trob = base
-                // let base_reg = self.devirtualize_abi_register(base, stack_offset_bytes,
-                // 8); self.generic_mov(assembly, base_reg, trob, trob);
-
-                // // dest = mofs + index * sizeof(typ) + base
-                // emit_line!(assembly, "add {dest}, {dest}, {trob}");
             }
             (
                 il::preprocessed::Operand::Vreg(base),
@@ -502,56 +456,9 @@ impl Arm64 {
                 il::preprocessed::Operand::Vreg(member_offset),
             ) => {
                 todo!();
-                // let trob = Self::TEMP_REG_OPERAND_B;
-                // let tlit = Self::TEMP_LITERAL_A;
-                // /*
-                //     %trob =mem %idx
-                //     %tlit =l imm sizeof(typ)
-                //     %trob *= %tlit
-                //     %dest =l %mofs
-                //     %dest += %trob
-                //     %trob =mem %base
-                //     %dest += %trob
-                // */
-
-                // // trob = index
-                // let index_reg = self.devirtualize_abi_register(index,
-                // stack_offset_bytes, 8); self.generic_mov(assembly, index_reg, trob,
-                // trob);
-
-                // let ofs_reg = Self::TEMP_LITERAL_A;
-
-                // // tlit = sizeof(typ)
-                // self.load_imm32(assembly, tlit, sizeoftyp);
-
-                // // trob = index * sizeof(typ)
-                // emit_line!(assembly, "mul {trob}, {trob}, {tlit} ; lea:idx*size");
-
-                // // dest = mofs
-                // let member_offset_reg =
-                //     self.devirtualize_abi_register(member_offset, stack_offset_bytes,
-                // 8); self.generic_mov(assembly, member_offset_reg, dest, tlit);
-                // // dest = mofs + index * sizeof(typ)
-                // emit_line!(assembly, "add {dest}, {dest}, {trob} ; lea:base+sidx");
-
-                // // trob = base
-                // let base_reg = self.devirtualize_abi_register(base, stack_offset_bytes,
-                // 8); self.generic_mov(assembly, base_reg, trob, trob);
-
-                // // dest = mofs + index * sizeof(typ) + base
-                // emit_line!(assembly, "add {dest}, {dest}, {trob}");
             }
             (_, _, _) => {
                 todo!();
-                // let trob = Self::TEMP_REG_OPERAND_B;
-                // let tlit = Self::TEMP_LITERAL_A;
-                // self.emit_reg_copy_instruction(assembly, trob, index);
-                // self.load_imm32(assembly, tlit, sizeoftyp);
-                // emit_line!(assembly, "mul {trob}, {trob}, tlit");
-                // self.emit_reg_copy_instruction(assembly, dest, member_offset);
-                // emit_line!(assembly, "add {dest}, {dest}, {trob} ; lea:base+sidx");
-                // self.emit_reg_copy_instruction(assembly, trob, base_addr);
-                // emit_line!(assembly, "add {dest}, {dest}, {trob} ; lea:base+sidx");
             }
         }
     }
@@ -903,7 +810,14 @@ impl CodeGenBackendTrait for Arm64 {
                 todo!()
             }
             il::preprocessed::Instruction::Binop(bin_op, lhs, rhs) => {
-                todo!()
+                let lhs = self.emit_operand(func, assembly, lhs, stack_offset_bytes);
+                let rhs = self.emit_operand(func, assembly, rhs, stack_offset_bytes);
+                assembly.emit_instr(Arm64Asm::BinOp {
+                    op: bin_op,
+                    dest,
+                    lhs,
+                    rhs,
+                });
             }
             il::preprocessed::Instruction::UnOp(un_op, operand) => todo!(),
             il::preprocessed::Instruction::GetMemberAddr {
@@ -920,8 +834,8 @@ impl CodeGenBackendTrait for Arm64 {
                 index,
             } => todo!(),
         };
-        let dbginfo = format!("\t{assignee:?} (aka {dest}) <- ...");
-        assembly.emit_comment(&dbginfo);
+        // let dbginfo = format!("\t{assignee:?} (aka {dest}) <- ...");
+        // assembly.emit_comment(&dbginfo);
     }
 
     fn emit_terminator(
@@ -949,7 +863,10 @@ impl CodeGenBackendTrait for Arm64 {
                 assembly.emit_instr(Arm64Asm::Ret);
             }
             il::preprocessed::Terminator::Jnz(operand, taken, not_taken) => {
-                todo!()
+                let cond = self.emit_operand(func, assembly, operand, stack_offset_bytes);
+                let cond_reg = self.fix_unstack_variable(assembly, cond, Self::TEMP_REG_OPERAND_A);
+                assembly.emit_instr(Arm64Asm::Cbnz(cond_reg, taken));
+                assembly.emit_instr(Arm64Asm::Jump(not_taken));
             }
         }
     }
@@ -993,6 +910,17 @@ impl CodeGenBackendTrait for Arm64 {
     ) {
         let mut stack_offset_bytes = 0;
         let fdata = &ctx.functions[func];
+        match fdata.linkage {
+            il::ILLinkage::Export => {
+                assembly.emit_instr(Arm64Asm::GlobalLabel(fdata.name));
+            }
+            il::ILLinkage::Thread => todo!(),
+            il::ILLinkage::ExportThread => todo!(),
+            il::ILLinkage::Internal => {
+                assembly.emit_instr(Arm64Asm::LocalLabel(fdata.name));
+            }
+        }
+
         for block in &fdata.blocks {
             self.emit_block(assembly, func, ctx, block, &mut stack_offset_bytes);
         }
@@ -1007,7 +935,7 @@ impl CodeGenBackendTrait for Arm64 {
         for func in module.functions.keys() {
             self.emit_function(&mut asm, func, &module);
         }
-        // dbg!(&self.regmap);
+        dbg!(&self.regmap);
         asm
     }
 }
