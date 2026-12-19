@@ -10,7 +10,7 @@ use clap::Parser;
 use librqbe::codegen::AssemblyDebugLevel;
 use librqbe::ssaify::{ControlFlowGraph, PhiNodeInsertion};
 use librqbe::target::CompilationTarget;
-use log::{LevelFilter, error, info};
+use log::{LevelFilter, error, info, trace};
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -28,7 +28,7 @@ macro_rules! recast_boxdyn_err {
         match $e {
             Ok(v) => v,
             Err(err) => {
-                error!("{err}");
+                // error!("{err}");
                 return Err(err);
             }
         }
@@ -77,13 +77,13 @@ impl Cli {
         self.infiles.len() > 1
     }
     fn outfile_for(&self, infile: &Path) -> PathBuf {
-        if self.is_batch_mode() {
-            let mut buf = infile.to_path_buf();
-            buf.add_extension("s");
-            buf
-        } else {
-            self.outfile()
-        }
+        // if self.is_batch_mode() {
+        let mut buf = infile.to_path_buf();
+        buf.add_extension("s");
+        buf
+        // } else {
+        // self.outfile()
+        // }
     }
     fn create_outfile(&self, infile: &Path) -> std::io::Result<std::fs::File> {
         let name = self.outfile_for(infile);
@@ -101,12 +101,13 @@ static _LOCK_STDOUT: Mutex<()> = Mutex::new(());
 
 fn thread_work(
     ticker_number: usize,
-    cli: &Cli,
-    path: &Path,
+    cli: Arc<Cli>,
+    path: PathBuf,
     target: Arc<CompilationTarget>,
 ) -> Result<(), Box<dyn Error + Send>> {
-    let outfile = cli.outfile_for(path);
-    let s = read_to_string(path).map_err(QBEDriverError::from_io)?;
+    let outfile = cli.outfile_for(&path);
+    let s =
+        read_to_string(&path).map_err(|_| QBEDriverError::file_not_found(path.to_path_buf()))?;
     let p = librqbe::parse::Parser::new(&s, Arc::clone(&target));
 
     let mut module = match p.parse_module() {
@@ -169,15 +170,15 @@ fn thread_work(
 
     let mut backend = librqbe::codegen::select_backend(Arc::clone(&target))
         .map_err(QBEDriverError::unsupported_target)?;
-    let asm = backend.emit(checked, librqbe::codegen::AssemblyDebugLevel::TraceModule);
-    println!("asm:\n{}", asm);
+    let asm = backend.emit(checked, cli.dbginfo);
+    // println!("asm:\n{}", asm);
 
     info!(
         "{}: writing assembly to {}",
         path.display(),
         outfile.display()
     );
-    let mut outfile = cli.create_outfile(path).map_err(QBEDriverError::from_io)?;
+    let mut outfile = cli.create_outfile(&path).map_err(QBEDriverError::from_io)?;
     outfile
         .write_all(asm.as_bytes())
         .map_err(QBEDriverError::from_io)?;
@@ -198,6 +199,8 @@ enum QBEDriverError {
     InvalidBatchModeUsage,
     #[error("{0}")]
     IO(#[from] std::io::Error),
+    #[error("File not found: {0}")]
+    FileNotFound(PathBuf),
     #[error("{0}")]
     InvalidUse(#[from] librqbe::ssaify::TempUsageError),
     #[error("{0}")]
@@ -226,43 +229,50 @@ impl QBEDriverError {
     pub fn parse_error(err: librqbe::parse::ParseError) -> Box<dyn Error + Send> {
         Box::new(QBEDriverError::ParseError(err)).dynify()
     }
+    pub fn file_not_found(path: PathBuf) -> Box<dyn Error + Send> {
+        Box::new(QBEDriverError::FileNotFound(path)).dynify()
+    }
     pub fn dynify(self: Box<Self>) -> Box<dyn Error + Send> {
         self
     }
 }
 
 fn main_driver() -> Result<(), Box<dyn Error>> {
-    let cli = Cli::parse();
+    let cli = Arc::new(Cli::parse());
 
-    simplelog::SimpleLogger::init(cli.logging_verbosity(), simplelog::Config::default()).unwrap();
+    simplelog::SimpleLogger::init(cli.logging_verbosity(), simplelog::Config::default())
+        .expect("logger already initialized");
     let target = Arc::new(CompilationTarget::host());
 
     dbg!(&cli);
 
-    // std::thread::scope(|s| {
-    //     let mut handles = Vec::with_capacity(args.len());
-    //     for path in &args {
-    //         let t_clone = Arc::clone(&t);
-    //         handles.push(s.spawn(move || thread_work(path, t_clone)));
-    //     }
-    //     for handle in handles {
-    //         let id = handle.thread().id();
-    //         if let Err(e) = handle.join().unwrap() {
-    //             trace!("thread with {id:?} errored:\n{e}");
-    //         }
-    //     }
-    // });
     if cli.infiles.is_empty() {
-        return Err(Box::new(QBEDriverError::MissingInputFiles));
+        return Err(QBEDriverError::missing_input_files());
     }
     if cli.is_batch_mode() && cli.outfile.is_some() {
-        return Err(Box::new(QBEDriverError::InvalidBatchModeUsage));
+        return Err(QBEDriverError::invalid_batch_mode_usage());
     }
-
     println!("launchgin rQBE for target triple {}", target.triple());
-    for (i, path) in cli.infiles.iter().enumerate() {
-        recast_boxdyn_err!(thread_work(i, &cli, path, Arc::clone(&target)))
-    }
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(cli.infiles.len());
+        for (id, path) in cli.infiles.iter().enumerate() {
+            let thread_target = Arc::clone(&target);
+            let thread_cli = Arc::clone(&cli);
+            handles.push((
+                id,
+                s.spawn(move || thread_work(id, thread_cli, path.to_path_buf(), thread_target)),
+            ));
+        }
+        for (id, handle) in handles {
+            if let Err(e) = handle.join().unwrap() {
+                error!("error in batch job {id}: {e}")
+            }
+        }
+    });
+    // for (i, path) in cli.infiles.iter().enumerate() {
+    //     recast_boxdyn_err!(thread_work(i, &cli, path, Arc::clone(&target)));
+    // }
 
     Ok(())
 }

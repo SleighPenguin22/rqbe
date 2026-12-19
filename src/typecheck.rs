@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     StringKey,
-    il::{ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
+    il::{ILABITyp, ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
     ssaify::ControlFlowGraph,
     target::CompilationTarget,
     visit,
@@ -82,7 +82,7 @@ pub enum TypeCheckError {
     },
     /// A return value was given that does not match the function's return type
     #[error(
-        "while typechecking the function `{func_name}`:\nthe function {func_name} has the return type {expected}, but this return statement returns a value of type {received}"
+        "while typechecking the function `{func_name}`:\nthe function `{func_name}` has the return type {expected}, but this return statement returns a value of type {received}"
     )]
     MismatchedReturnValue {
         func_name: Box<str>,
@@ -91,7 +91,7 @@ pub enum TypeCheckError {
     },
     /// A return value was given for a function that returns [`ILType::Zero`]
     #[error(
-        "while typechecking the function `{func_name}`:\nthe function {func_name} does not return values, but this return statement returns a value of type {received}"
+        "while typechecking the function `{func_name}`:\nthe function `{func_name}` does not return values, but this return statement returns a value of type {received}"
     )]
     UnexpectedNonZeroReturnvalue {
         func_name: Box<str>,
@@ -105,6 +105,10 @@ pub enum TypeCheckError {
         func_name: Box<str>,
         expected: ILType,
     },
+    #[error(
+        "functions called `main` must return an integer type or the `Zero` type, but this definition returns {0}"
+    )]
+    InvalidMainReturnType(ILType),
 }
 
 pub struct TypeCheck<'m> {
@@ -112,6 +116,11 @@ pub struct TypeCheck<'m> {
     cfg: &'m ControlFlowGraph,
     binding_types: HashMap<UniqueTemp, ILType>,
     target: &'m CompilationTarget,
+}
+#[derive(Clone, Copy, Debug)]
+enum FunctionKind {
+    Main,
+    Regular,
 }
 
 impl<'m> TypeCheck<'m> {
@@ -148,7 +157,10 @@ impl<'m> TypeCheck<'m> {
         err_sink: &'e mut Vec<TypeCheckError>,
     ) -> Result<(), &'e TypeCheckError> {
         let func_data = &self.ctx.functions()[func];
+
         let sig = &func_data.signature;
+        let sig_returns = self.verify_func_return_type(err_sink, func_data, sig)?;
+        dbg!(sig_returns);
         self.check_params(func, sig, err_sink)?;
         let topdown = visit::DomTreeTopDown::new(
             self.cfg,
@@ -161,7 +173,7 @@ impl<'m> TypeCheck<'m> {
             for item in &block.items {
                 self.check_item(func, item, err_sink)?;
             }
-            self.check_terminator(func, func_data, block, err_sink)?;
+            self.check_terminator(func, sig_returns, func_data, block, err_sink)?;
         }
         for block in topdown.iter() {
             let block = self.ctx.get_block(block);
@@ -170,6 +182,30 @@ impl<'m> TypeCheck<'m> {
             }
         }
         Ok(())
+    }
+
+    fn verify_func_return_type<'e>(
+        &mut self,
+        err_sink: &'e mut Vec<TypeCheckError>,
+        func_data: &crate::il::ILFunctionData,
+        sig: &crate::il::ILSignatureData,
+    ) -> Result<FunctionKind, &'e TypeCheckError> {
+        if let "main" = func_data.name.unintern().as_ref() {
+            match sig.returns.base() {
+                ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64 | ILType::Zero => {
+                    Ok(FunctionKind::Main)
+                }
+                _ => {
+                    self.sink_error(
+                        TypeCheckError::InvalidMainReturnType(sig.returns.base()),
+                        err_sink,
+                    )?;
+                    Ok(FunctionKind::Main)
+                }
+            }
+        } else {
+            Ok(FunctionKind::Regular)
+        }
     }
 
     fn check_params<'e>(
@@ -232,20 +268,21 @@ impl<'m> TypeCheck<'m> {
     fn check_terminator<'e>(
         &mut self,
         func: ILFunction,
+        sig_returns: FunctionKind,
         func_data: &crate::il::ILFunctionData,
         block: &crate::il::ILBlockData,
         err_sink: &'e mut Vec<TypeCheckError>,
     ) -> Result<(), &'e TypeCheckError> {
-        Ok(match block.terminator {
-            crate::il::ILTerminator::ReturnVal(iloperand) => {
+        match (block.terminator, sig_returns) {
+            (crate::il::ILTerminator::ReturnVal(return_value), FunctionKind::Regular) => {
                 self.compare_func_return_types(
                     func,
-                    iloperand,
+                    return_value,
                     func_data.signature.returns.base,
                     err_sink,
                 )?;
             }
-            crate::il::ILTerminator::Return => {
+            (crate::il::ILTerminator::Return, FunctionKind::Regular) => {
                 if func_data.signature.returns.base != ILType::Zero {
                     return self.sink_error(
                         TypeCheckError::MismatchedReturnValue {
@@ -257,8 +294,13 @@ impl<'m> TypeCheck<'m> {
                     );
                 }
             }
+            (crate::il::ILTerminator::Return, FunctionKind::Main) => {}
+            (crate::il::ILTerminator::ReturnVal(return_value), FunctionKind::Main) => {
+                self.compare_func_return_types(func, return_value, ILType::I8, err_sink)?;
+            }
             _ => {}
-        })
+        };
+        Ok(())
     }
 
     fn get_temp_typ(&self, temp: UniqueTemp) -> ILType {

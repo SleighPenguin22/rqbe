@@ -4,7 +4,9 @@
 use std::{collections::HashMap, sync::Arc};
 
 use indexmap::IndexMap;
+use log::{info, trace};
 
+const LINE_COMMENT_START: &str = "//";
 use crate::{
     StringKey,
     codegen::{AssemblyDebugLevel, AssemblyOutput, CodeGenBackendTrait},
@@ -16,7 +18,10 @@ use crate::{
 };
 
 impl AssemblyOutput<Arm64Asm> {
-    fn emit_comment(&mut self, comment: &str) {
+    fn emit_comment(&mut self, comment: &str, level: AssemblyDebugLevel) {
+        if self.debug_level < level {
+            return;
+        }
         self.emit_instr(Arm64Asm::DebugLine(crate::intern::intern_str(comment)));
     }
 }
@@ -187,10 +192,10 @@ impl std::fmt::Display for Arm64Asm {
             }
             Arm64Asm::DebugLine(string_key) => {
                 let s = string_key.unintern();
-                if s.starts_with(";") {
+                if s.starts_with(LINE_COMMENT_START) {
                     f.write_str(&s)
                 } else {
-                    write!(f, ";{s}")
+                    write!(f, "{LINE_COMMENT_START}{s}")
                 }
             }
             Arm64Asm::MovK16Shifted { dest, n, sham } => {
@@ -400,11 +405,14 @@ impl Arm64 {
     ) {
         debug_assert!(!temp.is_stack());
         if src == dest {
-            println!("skipping redundant mov");
+            // println!("skipping redundant mov");
             return;
         }
-        assembly.emit_comment(&format!(" ^gmov {dest} <- {src} (via {temp})"));
-        let temp = self.fix_unstack_variable(assembly, src, temp);
+        assembly.emit_comment(
+            &format!("gmov {dest} <- {src} (via {temp})"),
+            AssemblyDebugLevel::TraceModule,
+        );
+        let temp = self.fix_unstack_load_variable(assembly, src, temp);
         if dest.is_stack() {
             assembly.emit_instr(Arm64Asm::StrReg {
                 src: temp,
@@ -413,7 +421,10 @@ impl Arm64 {
         } else {
             assembly.emit_instr(Arm64Asm::MovReg { dest, n: temp });
         };
-        assembly.emit_comment(&format!(" !gmov {dest} <- {src} (via {temp})\n"));
+        assembly.emit_comment(
+            &format!("gmov {dest} <- {src} (via {temp})"),
+            AssemblyDebugLevel::TraceModule,
+        );
     }
 
     fn load_effective_address(
@@ -721,7 +732,7 @@ impl Arm64 {
     ///
     /// then return the non-stack register, which is `reg` if it wasn't a stack slot to
     /// begin with, otherwise, return `fix_reg`
-    fn fix_unstack_variable(
+    fn fix_unstack_load_variable(
         &self,
         assembly: &mut AssemblyOutput<Arm64Asm>,
         reg: Register,
@@ -740,8 +751,8 @@ impl Arm64 {
     /// Emit a `cmp` instruction comparing `lhs` and `rhs`, loading them from stack memory
     /// if necessary
     fn helper_cmp(&self, assembly: &mut AssemblyOutput<Arm64Asm>, lhs: Register, rhs: Register) {
-        let lhs = self.fix_unstack_variable(assembly, lhs, Self::TEMP_REG_OPERAND_A);
-        let rhs = self.fix_unstack_variable(assembly, rhs, Self::TEMP_REG_OPERAND_A);
+        let lhs = self.fix_unstack_load_variable(assembly, lhs, Self::TEMP_REG_OPERAND_A);
+        let rhs = self.fix_unstack_load_variable(assembly, rhs, Self::TEMP_REG_OPERAND_A);
         assembly.emit_instr(Arm64Asm::Cmp(lhs, rhs));
     }
 
@@ -811,13 +822,22 @@ impl CodeGenBackendTrait for Arm64 {
             }
             il::preprocessed::Instruction::Binop(bin_op, lhs, rhs) => {
                 let lhs = self.emit_operand(func, assembly, lhs, stack_offset_bytes);
+
                 let rhs = self.emit_operand(func, assembly, rhs, stack_offset_bytes);
+                let lhs = self.fix_unstack_load_variable(assembly, lhs, Self::TEMP_REG_OPERAND_A);
+                let rhs = self.fix_unstack_load_variable(assembly, rhs, Self::TEMP_REG_OPERAND_B);
+                let temp = if dest.is_stack() {
+                    Self::TEMP_REG_DEST
+                } else {
+                    dest
+                };
                 assembly.emit_instr(Arm64Asm::BinOp {
                     op: bin_op,
-                    dest,
+                    dest: temp,
                     lhs,
                     rhs,
                 });
+                self.generic_mov(assembly, temp, dest, temp);
             }
             il::preprocessed::Instruction::UnOp(un_op, operand) => todo!(),
             il::preprocessed::Instruction::GetMemberAddr {
@@ -864,7 +884,8 @@ impl CodeGenBackendTrait for Arm64 {
             }
             il::preprocessed::Terminator::Jnz(operand, taken, not_taken) => {
                 let cond = self.emit_operand(func, assembly, operand, stack_offset_bytes);
-                let cond_reg = self.fix_unstack_variable(assembly, cond, Self::TEMP_REG_OPERAND_A);
+                let cond_reg =
+                    self.fix_unstack_load_variable(assembly, cond, Self::TEMP_REG_OPERAND_A);
                 assembly.emit_instr(Arm64Asm::Cbnz(cond_reg, taken));
                 assembly.emit_instr(Arm64Asm::Jump(not_taken));
             }
@@ -930,8 +951,7 @@ impl CodeGenBackendTrait for Arm64 {
         module: crate::il::preprocessed::Module,
         debug_level: AssemblyDebugLevel,
     ) -> AssemblyOutput<Arm64Asm> {
-        let mut asm = AssemblyOutput::new(crate::codegen::AssemblyDebugLevel::TraceModule);
-        let mut stack_offset_bytes = 0;
+        let mut asm = AssemblyOutput::new(debug_level);
         for func in module.functions.keys() {
             self.emit_function(&mut asm, func, &module);
         }

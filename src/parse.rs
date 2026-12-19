@@ -973,20 +973,20 @@ impl Parser {
                 address,
             });
         } else {
-            trace!("not a store");
+            // trace!("not a store");
             self.idx = start;
         };
         if let Ok(call) = self.parse_block_item_call() {
             return Ok(il::ILBlockItem::Call(call));
         } else {
-            trace!("not a call");
+            // trace!("not a call");
             self.idx = start;
         };
 
         if let Ok((temp, typ, instr)) = self.parse_block_item_assign() {
             return Ok(il::ILBlockItem::AssignInstr(temp, typ, instr));
         } else {
-            trace!("not an assign");
+            // trace!("not an assign");
             self.idx = start;
         }
         let tok = self.peek_res();
@@ -1023,7 +1023,7 @@ impl Parser {
             let typ = match self.parse_abitype(restore) {
                 Ok(typ) => typ,
                 Err(e) => {
-                    trace!("dotdotdot");
+                    // trace!("dotdotdot");
                     let t = exp_tok!(self, dotdotdot);
                     if t.is_ok() {
                         is_variadic = true;
@@ -1051,11 +1051,11 @@ impl Parser {
         &mut self,
     ) -> Result<(il::ILTemp, il::ILType, il::ILInstruction), ParseError> {
         let restore = self.idx;
-        trace!("percent name");
+        // trace!("percent name");
         let idx_start = restore;
         let tok = self.peek_res()?;
         let TokenKind::Percent = tok.kind else {
-            trace!("exp percent got {tok}");
+            // trace!("exp percent got {tok}");
             self.idx = idx_start;
             return Err(ParseError::UnexpectedToken(tok));
         };
@@ -1067,7 +1067,7 @@ impl Parser {
         };
         self.idx += 1;
         let _ = idx_start;
-        trace!("is");
+        // trace!("is");
         exp_tok!(self, '=')?;
         let typ = self.parse_basetype(restore)?;
         let instr = self.parse_instr()?;

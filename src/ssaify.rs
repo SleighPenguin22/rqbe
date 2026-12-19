@@ -502,7 +502,7 @@ impl ControlFlowGraph {
 impl ILOperand {
     fn rename_use(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
         if let ILOperand::Temp(t) = self {
-            trace!("usage of {}", t.name().unintern());
+            // trace!("usage of {}", t.name().unintern());
             t.rename_rhs_use(stacks);
         }
     }
@@ -561,7 +561,7 @@ impl ILTemp {
         *old_count += 1;
     }
     fn pop_old_def(&self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
-        trace!("pop old def of {}", self.name().unintern());
+        // trace!("pop old def of {}", self.name().unintern());
         stacks.get_mut(&self.name()).unwrap().1.pop().unwrap();
     }
 }
@@ -593,7 +593,7 @@ impl ILBlockItem {
                 assignee.0.rename_lhs_def(stacks);
             }
             ILBlockItem::AssignInstr(assignee, _, _) => {
-                trace!("def of {}", assignee.name().unintern());
+                // trace!("def of {}", assignee.name().unintern());
                 assignee.rename_lhs_def(stacks);
             }
             _ => {}
@@ -1037,11 +1037,11 @@ impl PhiNodeInsertion {
                         let preds = self.cfg.get_predecessors(frontier_block);
                         push_var_into_phinode(assigned_typ, var, preds, block);
                     } else {
-                        trace!(
-                            "var `{}` dead after {}",
-                            var.unintern(),
-                            frontier_block.label().unintern()
-                        );
+                        // trace!(
+                        //     "var `{}` dead after {}",
+                        //     var.unintern(),
+                        //     frontier_block.label().unintern()
+                        // );
                     }
                     self.set_has_already(meta, frontier_block, itercount);
                     if meta[&frontier_block].node_work >= itercount {
@@ -1144,7 +1144,7 @@ impl PhiNodeInsertion {
         let cur_label = cur_block.label;
         // we must first process phi-nodes
         for phi in &mut cur_block.phis {
-            trace!("phi-defs for {}", phi.assignee.name().unintern());
+            // trace!("phi-defs for {}", phi.assignee.name().unintern());
             phi.assignee.rename_lhs_def(stacks);
         }
         // so that the block can use its definitions in its items
