@@ -237,7 +237,7 @@ impl DisplayModuleItem for ILOperand {
             ILOperand::Temp(iltemp) => iltemp.display_module_item(ctx),
             ILOperand::Global(string_id) => string_id.unintern().into_string(),
             ILOperand::ConstInt(i) => i.to_string(),
-            ILOperand::ConstFloat(f) => format!("s_{}", f32::from_bits(f)),
+            ILOperand::ConstSingle(f) => format!("s_{}", f32::from_bits(f)),
             ILOperand::ConstDouble(d) => format!("d_{}", f64::from_bits(d)),
         }
     }

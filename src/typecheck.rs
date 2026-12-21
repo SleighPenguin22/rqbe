@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     StringKey,
-    il::{ILABITyp, ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
+    il::{ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
     ssaify::ControlFlowGraph,
     target::CompilationTarget,
     visit,
@@ -27,7 +27,13 @@ impl UniqueTemp {
 pub enum TypeCheckError {
     /// The assignment to a regular temporary is invalid.
     #[error(
-        "while typechecking the function `{func_name}`:\nThe temporary {unique_temp_name}.{unique_temp_number} is declared with the type {expected}, but a value of type {received} was provided."
+        "while typechecking the function `{func_name}`:\n\
+        The temporary {unique_temp_name}.{unique_temp_number} \
+        is declared with the type {expected}, \
+        but a value of type {received} was provided.\
+        \n\
+        Consider assigning to {unique_temp_name}.{unique_temp_number} \
+        an instruction which produces value of type {expected}."
     )]
     InvalidAssignment {
         func_name: Box<str>,
@@ -37,7 +43,11 @@ pub enum TypeCheckError {
         received: ILType,
     },
     #[error(
-        "while typechecking the function `{func_name}`:\nThe operand {operand} was expected to have the type {expected}, but it has type {received}"
+        "while typechecking the function `{func_name}`:\n\
+        The operand {operand} was expected to have the type {expected}, \
+        but it has type {received}.\
+        \n\
+        Consider supplying a value of type {expected}"
     )]
     InvalidOperandType {
         func_name: Box<str>,
@@ -46,12 +56,17 @@ pub enum TypeCheckError {
         received: ILType,
     },
     #[error(
-        "while typechecking the function `{func_name}`:\nThe temporary {temp} is not in SSA form after SSA-ification"
+        "while typechecking the function `{func_name}`:\n\
+        The temporary {temp} is not in SSA form after SSA-ification\
+        \n\
+        Typechecking expects all temporaries to be in SSA-form"
     )]
     StrayNonSSATemp { func_name: Box<str>, temp: Box<str> },
     #[error(
-        "while typechecking the function `{func_name}`:\nA value of type {expected} was expected, which has size {expected_size}.\
-        The supplied value (operand {operand}) uses the global `{received_global}` which has a size of {received_global_size} bytes.\n"
+        "while typechecking the function `{func_name}`:\n\
+        A value of type {expected} was expected, which has size {expected_size}.\
+        The supplied value (operand {operand}) uses the global `{received_global}`, \
+        which has a size of {received_global_size} bytes.\n"
     )]
     InvalidGlobalUsage {
         func_name: Box<str>,
@@ -62,7 +77,11 @@ pub enum TypeCheckError {
         received_global_size: u32,
     },
     #[error(
-        "while typechecking the function `{func_name}`:\nAn integer operand was expected, but the operand `{operand}` was given, which has type {received}"
+        "while typechecking the function `{func_name}`:\n\
+        An integer operand was expected, but the operand `{operand}` was given, \
+        which has type {received}.\
+        \n\
+        Consider supplying a value of type I8, I16, I32 or I64."
     )]
     NonIntegerOperand {
         func_name: Box<str>,
@@ -71,7 +90,9 @@ pub enum TypeCheckError {
     },
     /// An assignee was expected to have an integer type, but it has another
     #[error(
-        "while typechecking the function `{func_name}`:\nAn integer operand was assigned to {unique_temp_name}.{unique_temp_number}, but its declared type is {received}"
+        "while typechecking the function `{func_name}`:\n\
+        An integer operand was assigned to {unique_temp_name}.{unique_temp_number}, \
+        but its declared type is {received}"
     )]
     NonIntegerAssignee {
         func_name: Box<str>,
@@ -82,7 +103,11 @@ pub enum TypeCheckError {
     },
     /// A return value was given that does not match the function's return type
     #[error(
-        "while typechecking the function `{func_name}`:\nthe function `{func_name}` has the return type {expected}, but this return statement returns a value of type {received}"
+        "while typechecking the function `{func_name}`:\n\
+        the function `{func_name}` has the return type {expected}, \
+        but this return statement returns a value of type {received}.\
+        \n\
+        Consider returning a value of type {expected}"
     )]
     MismatchedReturnValue {
         func_name: Box<str>,
@@ -91,7 +116,11 @@ pub enum TypeCheckError {
     },
     /// A return value was given for a function that returns [`ILType::Zero`]
     #[error(
-        "while typechecking the function `{func_name}`:\nthe function `{func_name}` does not return values, but this return statement returns a value of type {received}"
+        "while typechecking the function `{func_name}`:\n\
+        the function `{func_name}` does not return values, \
+        but this return statement returns a value of type {received}.\
+        \n\
+        Consider omitting the value in this return instruction"
     )]
     UnexpectedNonZeroReturnvalue {
         func_name: Box<str>,
@@ -99,14 +128,21 @@ pub enum TypeCheckError {
     },
     /// A value-less return exists in a non-[`ILType::Zero`] function
     #[error(
-        "while typechecking the function `{func_name}`:\nthe function {func_name} returns values of type {expected}, but this return statement does not provide a value"
+        "while typechecking the function `{func_name}`:\n\
+        the function {func_name} returns values of type {expected}, \
+        but this return statement does not provide a value.\
+        \n\
+        Consider returning a value of type {expected}"
     )]
     UnexpectedZeroReturnvalue {
         func_name: Box<str>,
         expected: ILType,
     },
     #[error(
-        "functions called `main` must return an integer type or the `Zero` type, but this definition returns {0}"
+        "functions called `main` must return an integer type or the `Zero` type, \
+        but this definition returns values of type {0}.\
+        \n\
+        Consider changing the declaration type of `main` to have type `Zero`"
     )]
     InvalidMainReturnType(ILType),
 }
@@ -400,7 +436,7 @@ impl<'m> TypeCheck<'m> {
                     Ok(())
                 }
             },
-            ILOperand::ConstFloat(_) => {
+            ILOperand::ConstSingle(_) => {
                 let received = ILType::F32;
                 if let ILType::F32 = expected {
                     Ok(())
@@ -492,7 +528,7 @@ impl<'m> TypeCheck<'m> {
                 }
             },
 
-            ILOperand::ConstFloat(_) => {
+            ILOperand::ConstSingle(_) => {
                 if func_returns != ILType::F32 {
                     ILType::F32
                 } else {
@@ -534,6 +570,219 @@ impl<'m> TypeCheck<'m> {
         }
     }
 
+    fn check_instruction<'e>(
+        &self,
+        func: ILFunction,
+        assignee: UniqueTemp,
+        instr: crate::il::ILInstruction,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        let assignee_typ = self.get_temp_typ(assignee);
+        match instr {
+            crate::il::ILInstruction::Load(ilabityp, iloperand) => todo!(),
+            crate::il::ILInstruction::Immi64(_) => todo!(),
+            crate::il::ILInstruction::Immf64(_) => todo!(),
+            crate::il::ILInstruction::Copy(iloperand) => {
+                self.compare_operand_type(func, iloperand, assignee_typ, err_sink)
+            }
+            crate::il::ILInstruction::Cmp(cmp_op, iltype, iloperand, iloperand1) => todo!(),
+            crate::il::ILInstruction::Binop(bin_op, lhs, rhs) => match bin_op {
+                crate::il::BinOp::Add
+                | crate::il::BinOp::Sub
+                | crate::il::BinOp::Mul
+                | crate::il::BinOp::Div => {
+                    self.compare_operand_type(func, lhs, assignee_typ, err_sink)?;
+                    self.compare_operand_type(func, rhs, assignee_typ, err_sink)
+                }
+                crate::il::BinOp::Rem
+                | crate::il::BinOp::Udiv
+                | crate::il::BinOp::Urem
+                | crate::il::BinOp::Xor
+                | crate::il::BinOp::And
+                | crate::il::BinOp::Or => {
+                    self.require_integer_operand(func, lhs, err_sink)?;
+                    self.require_integer_operand(func, rhs, err_sink)?;
+                    self.require_assignee_integer(func, assignee, assignee_typ, instr, err_sink)
+                }
+                crate::il::BinOp::Sar | crate::il::BinOp::Shl | crate::il::BinOp::Shr => {
+                    self.require_integer_operand(func, lhs, err_sink)?;
+                    self.compare_operand_type(func, rhs, self.target.type_word(), err_sink)
+                }
+            },
+            crate::il::ILInstruction::Unop(un_op, arg) => match un_op {
+                crate::il::UnOp::Neg => {
+                    self.compare_operand_type(func, arg, assignee_typ, err_sink)
+                }
+                crate::il::UnOp::Alloc4 | crate::il::UnOp::Alloc8 | crate::il::UnOp::Alloc16 => {
+                    self.require_assignee_integer(func, assignee, assignee_typ, instr, err_sink);
+                    self.require_operand_typ(func, arg, self.target.type_long(), err_sink)?;
+                    Ok(())
+                }
+                crate::il::UnOp::Ext(ilabityp) => todo!(),
+                crate::il::UnOp::ExtS => {
+                    self.compare_operand_type(func, arg, self.target.type_single(), err_sink)?;
+                    self.require_assignee_typ(
+                        func,
+                        assignee,
+                        ILType::F32,
+                        assignee_typ,
+                        instr,
+                        err_sink,
+                    )
+                }
+                crate::il::UnOp::TruncD => todo!(),
+                crate::il::UnOp::ToFloat(ilabityp) => todo!(),
+                crate::il::UnOp::FromF64(ilabityp) => todo!(),
+                crate::il::UnOp::FromF32(ilabityp) => todo!(),
+            },
+        }
+    }
+}
+impl TypeCheck<'_> {
+    fn require_assignee_typ<'e>(
+        &self,
+        func: ILFunction,
+        assignee: UniqueTemp,
+        expected_typ: ILType,
+        received_typ: ILType,
+        instr: ILInstruction,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        let func_name = self.ctx.get_func_name(func).unintern();
+        let unique_temp_name = assignee.name().unintern();
+        if expected_typ.is_integer() {
+            if received_typ.is_integer() {
+                Ok(())
+            } else {
+                self.sink_error(
+                    TypeCheckError::NonIntegerAssignee {
+                        func_name,
+                        unique_temp_name,
+                        unique_temp_number: assignee.number(),
+                        received: received_typ,
+                        instr,
+                    },
+                    err_sink,
+                )
+            }
+        } else {
+            if expected_typ == received_typ {
+                Ok(())
+            } else {
+                self.sink_error(
+                    TypeCheckError::InvalidAssignment {
+                        func_name,
+                        unique_temp_name,
+                        unique_temp_number: assignee.number(),
+                        expected: expected_typ,
+                        received: received_typ,
+                    },
+                    err_sink,
+                )
+            }
+        }
+    }
+    /// assert that the assignee of `instr` must be of integer type
+    fn require_assignee_integer<'e>(
+        &self,
+        func: ILFunction,
+        assignee: UniqueTemp,
+        received_typ: ILType,
+        instr: ILInstruction,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        let func_name = self.ctx.get_func_name(func).unintern();
+        let unique_temp_name = assignee.name().unintern();
+        if received_typ.is_integer() {
+            Ok(())
+        } else {
+            self.sink_error(
+                TypeCheckError::NonIntegerAssignee {
+                    func_name,
+                    unique_temp_name,
+                    unique_temp_number: assignee.number(),
+                    instr,
+                    received: received_typ,
+                },
+                err_sink,
+            )
+        }
+    }
+
+    fn require_operand_typ<'e>(
+        &self,
+        func: ILFunction,
+        arg: ILOperand,
+        expected_typ: ILType,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        let func_name = self.ctx.get_func_name(func).unintern();
+        match arg {
+            ILOperand::Temp(iltemp) => {
+                let temp = self.temp_check_ssa(func, iltemp, err_sink)?;
+                let temp_typ = self.get_temp_typ(temp);
+                if expected_typ == temp_typ {
+                    Ok(())
+                } else {
+                    self.sink_error(
+                        TypeCheckError::InvalidOperandType {
+                            func_name,
+                            operand: arg,
+                            expected: expected_typ,
+                            received: temp_typ,
+                        },
+                        err_sink,
+                    )
+                }
+            }
+            ILOperand::Global(string_key) => todo!(),
+            ILOperand::ConstInt(_) => {
+                if expected_typ.is_integer() {
+                    Ok(())
+                } else {
+                    self.sink_error(
+                        TypeCheckError::InvalidOperandType {
+                            func_name,
+                            operand: arg,
+                            expected: expected_typ,
+                            received: ILType::I32,
+                        },
+                        err_sink,
+                    )
+                }
+            }
+            ILOperand::ConstSingle(_) => {
+                if expected_typ == ILType::F32 {
+                    Ok(())
+                } else {
+                    self.sink_error(
+                        TypeCheckError::InvalidOperandType {
+                            func_name,
+                            operand: arg,
+                            expected: expected_typ,
+                            received: ILType::F32,
+                        },
+                        err_sink,
+                    )
+                }
+            }
+            ILOperand::ConstDouble(_) => {
+                if expected_typ == ILType::F64 {
+                    Ok(())
+                } else {
+                    self.sink_error(
+                        TypeCheckError::InvalidOperandType {
+                            func_name,
+                            operand: arg,
+                            expected: expected_typ,
+                            received: ILType::F64,
+                        },
+                        err_sink,
+                    )
+                }
+            }
+        }
+    }
     fn require_integer_operand<'e>(
         &self,
         func: ILFunction,
@@ -562,7 +811,7 @@ impl<'m> TypeCheck<'m> {
             }
             ILOperand::Global(string_key) => todo!(),
             ILOperand::ConstInt(_) => Ok(()),
-            ILOperand::ConstFloat(_) => self.sink_error(
+            ILOperand::ConstSingle(_) => self.sink_error(
                 TypeCheckError::NonIntegerOperand {
                     func_name,
                     operand,
@@ -575,78 +824,6 @@ impl<'m> TypeCheck<'m> {
                     func_name,
                     operand,
                     received: ILType::F64,
-                },
-                err_sink,
-            ),
-        }
-    }
-
-    fn check_instruction<'e>(
-        &self,
-        func: ILFunction,
-        assignee: UniqueTemp,
-        ilinstruction: crate::il::ILInstruction,
-        err_sink: &'e mut Vec<TypeCheckError>,
-    ) -> Result<(), &'e TypeCheckError> {
-        let assignee_typ = self.get_temp_typ(assignee);
-        match ilinstruction {
-            crate::il::ILInstruction::Load(ilabityp, iloperand) => todo!(),
-            crate::il::ILInstruction::Immi64(_) => todo!(),
-            crate::il::ILInstruction::Immf64(_) => todo!(),
-            crate::il::ILInstruction::Copy(iloperand) => {
-                self.compare_operand_type(func, iloperand, assignee_typ, err_sink)
-            }
-            crate::il::ILInstruction::Cmp(cmp_op, iltype, iloperand, iloperand1) => todo!(),
-            crate::il::ILInstruction::Binop(bin_op, lhs, rhs) => match bin_op {
-                crate::il::BinOp::Add
-                | crate::il::BinOp::Sub
-                | crate::il::BinOp::Mul
-                | crate::il::BinOp::Div => {
-                    self.compare_operand_type(func, lhs, assignee_typ, err_sink)?;
-                    self.compare_operand_type(func, rhs, assignee_typ, err_sink)
-                }
-                crate::il::BinOp::Rem
-                | crate::il::BinOp::Udiv
-                | crate::il::BinOp::Urem
-                | crate::il::BinOp::Xor
-                | crate::il::BinOp::And
-                | crate::il::BinOp::Or => {
-                    self.require_integer_operand(func, lhs, err_sink)?;
-                    self.require_integer_operand(func, rhs, err_sink)?;
-                    self.require_integer_assignee(
-                        func,
-                        assignee,
-                        assignee_typ,
-                        ilinstruction,
-                        err_sink,
-                    )
-                }
-                crate::il::BinOp::Sar | crate::il::BinOp::Shl | crate::il::BinOp::Shr => {
-                    self.require_integer_operand(func, lhs, err_sink)?;
-                    self.compare_operand_type(func, rhs, self.target.type_word(), err_sink)
-                }
-            },
-            crate::il::ILInstruction::Unop(un_op, iloperand) => todo!(),
-        }
-    }
-
-    fn require_integer_assignee<'e>(
-        &self,
-        func: ILFunction,
-        assignee: UniqueTemp,
-        assignee_typ: ILType,
-        instr: ILInstruction,
-        err_sink: &'e mut Vec<TypeCheckError>,
-    ) -> Result<(), &'e TypeCheckError> {
-        match assignee_typ {
-            ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64 => Ok(()),
-            _ => self.sink_error(
-                TypeCheckError::NonIntegerAssignee {
-                    func_name: self.ctx.get_func_name(func).unintern(),
-                    unique_temp_name: assignee.1.unintern(),
-                    unique_temp_number: assignee.2,
-                    received: assignee_typ,
-                    instr,
                 },
                 err_sink,
             ),

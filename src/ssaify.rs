@@ -512,7 +512,7 @@ impl ILTemp {
     fn rename_rhs_use(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
         // dbg!(&stacks);
         let name = self.name();
-        let _ = stacks.entry(self.name()).or_insert((1, vec![0]));
+        stacks.entry(self.name()).or_insert((0, vec![]));
 
         let top = match stacks
             .get(&name)
@@ -550,7 +550,7 @@ impl ILTemp {
     }
 
     fn rename_lhs_def(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
-        let _ = stacks.entry(self.name()).or_insert((1, vec![0]));
+        stacks.entry(self.name()).or_insert((1, vec![]));
         // dbg!(&stacks, self.name().unintern());
         let count = stacks[&self.name()].0;
         self.number(count);
@@ -573,7 +573,7 @@ impl ILBlockItem {
                     arg.rename_use(stacks);
                 }
             }
-            ILBlockItem::AssignInstr(_, _, ilinstruction) => ilinstruction.number_usage(stacks),
+            ILBlockItem::AssignInstr(_, _, ilinstruction) => ilinstruction.rename_usage(stacks),
             ILBlockItem::Store {
                 as_type: _,
                 value: val,
@@ -613,7 +613,7 @@ impl ILBlockItem {
     }
 }
 impl ILInstruction {
-    fn number_usage(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
+    fn rename_usage(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
         match self {
             ILInstruction::Unop(_, arg)
             | ILInstruction::Copy(arg)
@@ -1147,14 +1147,11 @@ impl PhiNodeInsertion {
             // trace!("phi-defs for {}", phi.assignee.name().unintern());
             phi.assignee.rename_lhs_def(stacks);
         }
-        // so that the block can use its definitions in its items
         for item in &mut cur_block.items {
             item.rename_uses(stacks);
-        }
-        cur_block.terminator.rename_uses(stacks);
-        for item in &mut cur_block.items {
             item.rename_defs(stacks);
         }
+        cur_block.terminator.rename_uses(stacks);
 
         for y in self.cfg.get_successors(label) {
             let t_block = ctx.get_block_mut(y);

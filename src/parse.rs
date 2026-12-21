@@ -873,6 +873,7 @@ impl Parser {
             name,
             blocks,
             entry_idx: 0,
+            stack_frame_size: 0,
         };
         data.convert_fallthrough_to_jumps().unwrap();
         let data = self.tables.functions.push(data);
@@ -1149,6 +1150,7 @@ impl Parser {
 
     fn parse_abitype(&mut self, restore: usize) -> Result<il::ILABITyp, ParseError> {
         if let Ok(kw) = exp_tok!(self, idstr) {
+            trace!("kw = {kw}");
             let base = match kw.as_ref() {
                 "w" | "I32" => self.target.type_word(),
                 "l" | "I64" => self.target.type_long(),

@@ -4,9 +4,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use indexmap::IndexMap;
-use log::{info, trace};
 
-const LINE_COMMENT_START: &str = "//";
+const LINE_COMMENT_START: &str = "// ";
 use crate::{
     StringKey,
     codegen::{AssemblyDebugLevel, AssemblyOutput, CodeGenBackendTrait},
@@ -24,11 +23,50 @@ impl AssemblyOutput<Arm64Asm> {
         }
         self.emit_instr(Arm64Asm::DebugLine(crate::intern::intern_str(comment)));
     }
+
+    fn backpatch_stackframe(&mut self, idx: usize, func: ILFunction, offset: u32) {
+        match self.buffer.get_mut(idx) {
+            Some(instr) => {
+                let Arm64Asm::SysVAllocStackFrame {
+                    function,
+                    stack_frame_size,
+                } = instr
+                else {
+                    panic!("index {idx} is not a stackframe backpatch.")
+                };
+                if *function == func {
+                    *stack_frame_size = Some(offset);
+                } else {
+                    panic!(
+                        "the index {idx} corresponds to function {func:?}, but the function {function:?} was expected here"
+                    )
+                }
+            }
+            None => {
+                panic!("index {idx} does not exist")
+            }
+        }
+    }
+    fn create_stackframe_backpatch(&mut self, func: il::ILFunction) -> usize {
+        let idx = self.buffer.len();
+        self.emit_instr(Arm64Asm::SysVAllocStackFrame {
+            function: func,
+            stack_frame_size: None,
+        });
+        idx
+    }
 }
 
 use super::LinuxSystemVABI;
 
 pub enum Arm64Asm {
+    SysVAllocStackFrame {
+        function: ILFunction,
+        stack_frame_size: Option<u32>,
+    },
+    SysVRestoreSP {
+        stack_frame_size: u32,
+    },
     MovReg {
         dest: Register,
         n: Register,
@@ -242,6 +280,87 @@ impl std::fmt::Display for Arm64Asm {
             Arm64Asm::Cbnz(cond, label) => {
                 write!(f, "cbnz {cond}, {}", label.unintern())
             }
+            Arm64Asm::SysVRestoreSP {
+                stack_frame_size: offset,
+            } => {
+                if *offset == 0 {
+                    return Ok(());
+                }
+
+                write!(f, "add {0}, {0}, {offset}", Register::SP)
+            }
+            Arm64Asm::SysVAllocStackFrame {
+                function,
+                stack_frame_size,
+            } => match stack_frame_size {
+                Some(offset) => {
+                    if *offset == 0 {
+                        return Ok(());
+                    }
+                    write!(f, "sub {0}, {0}, {offset}", Register::SP)
+                }
+                None => panic!("stray backpatch directive for function {function:?}"),
+            },
+        }
+    }
+}
+
+struct Arm64RegAlloc {
+    integer_regs_used: IndexMap<ILFunction, u8>,
+    sse_regs_used: IndexMap<ILFunction, u8>,
+}
+
+impl Arm64RegAlloc {
+    const INT_REGS: &[Register] = &[
+        Register::X(13),
+        Register::X(14),
+        Register::X(15),
+        Register::X(16),
+        Register::X(17),
+    ];
+    const SSE_REGS: &[Register] = &[Register::V(13), Register::V(14)];
+    pub fn new() -> Self {
+        Self {
+            integer_regs_used: IndexMap::new(),
+            sse_regs_used: IndexMap::new(),
+        }
+    }
+
+    fn int_regs_used_in(&mut self, func: ILFunction) -> u8 {
+        *self.integer_regs_used.entry(func).or_default()
+    }
+    fn use_int_reg_in(&mut self, func: ILFunction) {
+        *self.integer_regs_used.entry(func).or_default() += 1
+    }
+    fn sse_regs_used_in(&mut self, func: ILFunction) -> u8 {
+        *self.sse_regs_used.entry(func).or_default()
+    }
+    fn use_sse_reg_in(&mut self, func: ILFunction) {
+        *self.sse_regs_used.entry(func).or_default() += 1
+    }
+
+    pub fn get_int_reg(&mut self, func: ILFunction, stack_offset_bytes: &mut u32) -> Register {
+        let iregs_used = self.int_regs_used_in(func);
+        if iregs_used < Self::INT_REGS.len() as u8 {
+            let alloc = Self::INT_REGS[iregs_used as usize];
+            self.use_int_reg_in(func);
+            alloc
+        } else {
+            let align = stack_offset_bytes.next_multiple_of(16);
+            *stack_offset_bytes = align + 8;
+            Register::StackOffset(align)
+        }
+    }
+    pub fn get_sse_reg(&mut self, func: ILFunction, stack_offset_bytes: &mut u32) -> Register {
+        let fregs_used = self.sse_regs_used_in(func);
+        if fregs_used < Self::SSE_REGS.len() as u8 {
+            let alloc = Self::SSE_REGS[fregs_used as usize];
+            self.use_sse_reg_in(func);
+            alloc
+        } else {
+            let align = stack_offset_bytes.next_multiple_of(16);
+            *stack_offset_bytes = align + 8;
+            Register::StackOffset(align)
         }
     }
 }
@@ -257,6 +376,7 @@ pub struct Arm64 {
     /// from the underlying type or something idk, it's not used at the moment.
     target: Arc<crate::target::CompilationTarget>,
     vreg_metadata: HashMap<VirtualRegister, VirtualRegisterMetaData>,
+    regalloc: Arm64RegAlloc,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Register {
@@ -391,6 +511,7 @@ impl Arm64 {
             regmap: IndexMap::new(),
             target,
             vreg_metadata: HashMap::new(),
+            regalloc: Arm64RegAlloc::new(),
         }
     }
 
@@ -686,10 +807,9 @@ impl Arm64 {
         let _ = stack_offset_bytes;
         let _ = operand;
         let _ = assembly;
-        let _ = func;
         match operand {
             il::preprocessed::Operand::Vreg(virtual_register) => {
-                self.devirtualize_abi_register(virtual_register, stack_offset_bytes, 8)
+                self.devirtualize_abi_register(virtual_register, func, stack_offset_bytes, 8)
             }
             il::preprocessed::Operand::Global(_) => {
                 self.emit_reg_copy_instruction(assembly, Self::TEMP_REG_OPERAND_A, operand);
@@ -777,13 +897,18 @@ impl Arm64 {
     fn devirtualize_abi_register(
         &mut self,
         virtual_register: VirtualRegister,
+        func: il::ILFunction,
         stack_offset_bytes: &mut u32,
         size_bytes: u32,
     ) -> Register {
         match self.regmap.get(&virtual_register) {
             Some(reg) => *reg,
             None => {
-                let reg = self.alloc_stack_abi(stack_offset_bytes, size_bytes);
+                let reg = if size_bytes <= 8 {
+                    self.regalloc.get_int_reg(func, stack_offset_bytes)
+                } else {
+                    self.alloc_stack_abi(stack_offset_bytes, size_bytes)
+                };
                 self.regmap.insert(virtual_register, reg);
                 reg
             }
@@ -801,7 +926,7 @@ impl CodeGenBackendTrait for Arm64 {
         instr: il::preprocessed::Instruction,
         stack_offset_bytes: &mut u32,
     ) {
-        let dest = self.devirtualize_abi_register(assignee, stack_offset_bytes, 8);
+        let dest = self.devirtualize_abi_register(assignee, func, stack_offset_bytes, 8);
         match instr {
             il::preprocessed::Instruction::Copy(operand) => {
                 self.emit_reg_copy_instruction(assembly, dest, operand);
@@ -839,7 +964,39 @@ impl CodeGenBackendTrait for Arm64 {
                 });
                 self.generic_mov(assembly, temp, dest, temp);
             }
-            il::preprocessed::Instruction::UnOp(un_op, operand) => todo!(),
+            il::preprocessed::Instruction::UnOp(un_op, operand) => match un_op {
+                il::UnOp::Neg => {}
+                il::UnOp::Alloc4 => {
+                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                        let _offset =
+                            self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 4);
+                    } else {
+                        unreachable!("can only alloc4 with literals")
+                    }
+                }
+                il::UnOp::Alloc8 => {
+                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                        let _offset =
+                            self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 8);
+                    } else {
+                        unreachable!("can only alloc8 with literals")
+                    }
+                }
+                il::UnOp::Alloc16 => {
+                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                        let _offset =
+                            self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 16);
+                    } else {
+                        unreachable!("can only alloc16 with literals")
+                    }
+                }
+                il::UnOp::Ext(ilabityp) => todo!(),
+                il::UnOp::ExtS => todo!(),
+                il::UnOp::TruncD => todo!(),
+                il::UnOp::ToFloat(ilabityp) => todo!(),
+                il::UnOp::FromF64(ilabityp) => todo!(),
+                il::UnOp::FromF32(ilabityp) => todo!(),
+            },
             il::preprocessed::Instruction::GetMemberAddr {
                 typ,
                 base_addr,
@@ -866,6 +1023,7 @@ impl CodeGenBackendTrait for Arm64 {
         terminator: il::preprocessed::Terminator,
         stack_offset_bytes: &mut u32,
     ) {
+        let ret_typ = ctx.functions[func].returns;
         match terminator {
             il::preprocessed::Terminator::Jmp(ilfunction, label) => {
                 assembly.emit_instr(Arm64Asm::Jump(label));
@@ -878,8 +1036,20 @@ impl CodeGenBackendTrait for Arm64 {
                 assembly.emit_instr(Arm64Asm::Ret);
             }
             il::preprocessed::Terminator::RetVal(operand) => {
-                let ret0 = self.integer_parameter_registers()[0];
-                self.emit_reg_copy_instruction(assembly, ret0, operand);
+                if ret_typ.base.is_integer() {
+                    let ret0 = self.integer_parameter_registers()[0];
+                    self.emit_reg_copy_instruction(assembly, ret0, operand);
+                } else if ret_typ.base.is_float() {
+                    let ret0 = self.sse_parameter_registers()[0];
+                    self.emit_reg_copy_instruction(assembly, ret0, operand);
+                } else if ret_typ.base.is_zero() {
+                    // do nothing
+                } else {
+                    todo!("MEMORY class return values")
+                }
+                assembly.emit_instr(Arm64Asm::SysVRestoreSP {
+                    stack_frame_size: *stack_offset_bytes,
+                });
                 assembly.emit_instr(Arm64Asm::Ret);
             }
             il::preprocessed::Terminator::Jnz(operand, taken, not_taken) => {
@@ -941,10 +1111,12 @@ impl CodeGenBackendTrait for Arm64 {
                 assembly.emit_instr(Arm64Asm::LocalLabel(fdata.name));
             }
         }
+        let idx: usize = assembly.create_stackframe_backpatch(func);
 
         for block in &fdata.blocks {
             self.emit_block(assembly, func, ctx, block, &mut stack_offset_bytes);
         }
+        assembly.backpatch_stackframe(idx, func, stack_offset_bytes);
     }
     fn emit_module(
         &mut self,
@@ -958,9 +1130,4 @@ impl CodeGenBackendTrait for Arm64 {
         dbg!(&self.regmap);
         asm
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 }

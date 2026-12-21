@@ -431,7 +431,7 @@ pub enum ILOperand {
     Global(StringKey),
     ConstInt(u64),
     /// an f32's bits stored verbatim to allow eq
-    ConstFloat(u32),
+    ConstSingle(u32),
     /// an f64's bits stored verbatim to allow eq
     ConstDouble(u64),
 }
@@ -441,7 +441,7 @@ impl std::fmt::Display for ILOperand {
             ILOperand::Temp(iltemp) => iltemp.to_string(),
             ILOperand::Global(string_id) => string_id.unintern().into_string(),
             ILOperand::ConstInt(i) => i.to_string(),
-            ILOperand::ConstFloat(f) => format!("s_{}", f32::from_bits(f)),
+            ILOperand::ConstSingle(f) => format!("s_{}", f32::from_bits(f)),
             ILOperand::ConstDouble(d) => format!("d_{}", f64::from_bits(d)),
         };
         write!(f, "{s}")
@@ -544,6 +544,21 @@ pub enum ILType {
     Aggregate(StringKey),
 }
 
+impl ILType {
+    pub const fn is_integer(self) -> bool {
+        matches!(self, ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64)
+    }
+    pub const fn is_float(self) -> bool {
+        matches!(self, ILType::F32 | ILType::F64)
+    }
+    pub const fn is_zero(self) -> bool {
+        matches!(self, ILType::Zero)
+    }
+    pub const fn is_aggregate(self) -> bool {
+        matches!(self, ILType::Aggregate(_))
+    }
+}
+
 impl std::fmt::Display for ILType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -617,6 +632,8 @@ pub struct ILFunctionData {
     /// Entry block is at index 0
     pub(crate) blocks: Vec<ILBlockData>,
     pub(crate) entry_idx: u32,
+
+    pub(crate) stack_frame_size: u32,
 }
 
 impl ILFunctionData {
@@ -780,6 +797,7 @@ pub mod preprocessed {
                 name: fdata.name,
                 blocks: checked_blocks,
                 entry_idx: fdata.entry_idx,
+                returns: fdata.signature.returns,
             };
             // we insert the function in the order that they appear in the source
             // [`ILModule`] so the same keys can be used
@@ -862,7 +880,7 @@ pub mod preprocessed {
                 }
                 super::ILOperand::Global(string_key) => Operand::Global(string_key),
                 super::ILOperand::ConstInt(n) => Operand::ConstInt(n),
-                super::ILOperand::ConstFloat(f) => Operand::ConstFloat(f),
+                super::ILOperand::ConstSingle(f) => Operand::ConstFloat(f),
                 super::ILOperand::ConstDouble(d) => Operand::ConstDouble(d),
             }
         }
@@ -969,6 +987,7 @@ pub mod preprocessed {
         // pub(crate) attributes: ILAttributes,
         pub linkage: ILLinkage,
         pub(crate) params: Vec<(ILABITyp, VirtualRegister)>,
+        pub(crate) returns: ILABITyp,
         pub(crate) name: StringKey,
         /// Entry block is at index 0
         pub(crate) blocks: Vec<Block>,

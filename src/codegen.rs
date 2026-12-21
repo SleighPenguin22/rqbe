@@ -22,8 +22,8 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::il;
 use crate::il::preprocessed::VirtualRegister;
+use crate::il::{self, ILFunction};
 use crate::target::CompilationTarget;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Default, clap::ValueEnum)]
@@ -60,6 +60,7 @@ impl<Asm: Display> AssemblyOutput<Asm> {
         &self.buffer
     }
 }
+
 impl<Asm: Display> std::fmt::Display for AssemblyOutput<Asm> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for instr in &self.buffer {
@@ -95,6 +96,10 @@ pub trait LinuxSystemVABI {
     fn integer_result_registers(&self) -> &[Self::RegisterLike];
     /// Retrieve an ordered list that SSE-class return values should be placed in
     fn sse_result_registers(&self) -> &[Self::RegisterLike];
+}
+pub trait LinuxSystemVABIStackFrame {
+    fn create_backpatch(&mut self, func: ILFunction) -> usize;
+    fn fix_backpatch(&mut self, backpatch_idx: usize, func: ILFunction, offset: u32);
 }
 
 pub trait CodeGenBackendTrait {
@@ -170,6 +175,15 @@ impl CodeGenBackend {
 }
 
 mod arm64;
+
+#[derive(Default, Debug)]
+struct FunctionCodeGenData {
+    /// The size of the stack frame, in bytes.
+    ///
+    /// This is used to generate a `stack_pointer -= stack_frame_size_bytes` instruction
+    /// at the start of a function body
+    stack_frame_size_bytes: u32,
+}
 
 /// Select a backend appropriate for the given target.
 pub fn select_backend(

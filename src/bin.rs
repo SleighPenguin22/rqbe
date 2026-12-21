@@ -51,6 +51,9 @@ struct Cli {
 
     #[clap(short = 'd',action = clap::ArgAction::Count, help = "logging verbosity")]
     logging_verbosity: u8,
+
+    #[clap(long, default_value_t = false)]
+    batch_parallel: bool,
 }
 
 impl Cli {
@@ -254,25 +257,35 @@ fn main_driver() -> Result<(), Box<dyn Error>> {
     }
     println!("launchgin rQBE for target triple {}", target.triple());
 
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(cli.infiles.len());
-        for (id, path) in cli.infiles.iter().enumerate() {
+    if cli.batch_parallel {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(cli.infiles.len());
+            for (id, path) in cli.infiles.iter().enumerate() {
+                let thread_target = Arc::clone(&target);
+                let thread_cli = Arc::clone(&cli);
+                handles.push((
+                    id,
+                    s.spawn(move || thread_work(id, thread_cli, path.to_path_buf(), thread_target)),
+                ));
+            }
+            for (id, handle) in handles {
+                if let Err(e) = handle.join().unwrap() {
+                    error!("error in batch job {id}: {e}")
+                }
+            }
+        });
+    } else {
+        for (i, path) in cli.infiles.iter().enumerate() {
             let thread_target = Arc::clone(&target);
             let thread_cli = Arc::clone(&cli);
-            handles.push((
-                id,
-                s.spawn(move || thread_work(id, thread_cli, path.to_path_buf(), thread_target)),
+            recast_boxdyn_err!(thread_work(
+                i,
+                thread_cli,
+                path.to_path_buf(),
+                thread_target
             ));
         }
-        for (id, handle) in handles {
-            if let Err(e) = handle.join().unwrap() {
-                error!("error in batch job {id}: {e}")
-            }
-        }
-    });
-    // for (i, path) in cli.infiles.iter().enumerate() {
-    //     recast_boxdyn_err!(thread_work(i, &cli, path, Arc::clone(&target)));
-    // }
+    }
 
     Ok(())
 }

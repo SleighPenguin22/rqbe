@@ -66,6 +66,7 @@ impl<'thisbuilder> ILModuleBuilder {
             blocks: vec![],
             entry_idx: 0,
             linkage: ILLinkage::Export,
+            stack_frame_size: 0,
         };
         let f_id = self.ctx.functions.push(skeleton);
         ILFunctionBuilder::new(self, string_id, f_id, returns)
@@ -362,6 +363,7 @@ impl<'m> ILFunctionBuilder<'m> {
                 blocks: self.blocks,
                 linkage: ILLinkage::Export,
                 entry_idx,
+                stack_frame_size: 0,
             };
             self.for_module.ctx.functions[self.defined_id] = f_data;
             Ok(self.defined_id)
