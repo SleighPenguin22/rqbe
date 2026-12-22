@@ -14,6 +14,8 @@ pub mod target;
 pub mod typecheck;
 mod util;
 pub(crate) mod visit;
+
+pub mod opts;
 use keyvec::internkey;
 pub mod codegen;
 

@@ -146,6 +146,10 @@ impl ILModule {
             .map(|&decl| self.size_bytes_of_type(decl))
             .sum()
     }
+
+    pub(crate) fn ctx_mut(&mut self) -> &mut ILModuleContext {
+        &mut self.ctx
+    }
 }
 
 impl ILModule {
@@ -783,14 +787,15 @@ pub mod preprocessed {
             }
             let entry = super::ILBlockIdentifier(f, fdata.entry_block().label);
             let topdown_cfg =
-                crate::visit::DomTreeTopDown::new(&self.cfg, &self.cfg.domtree(entry));
+                { crate::visit::DomTreeTopDown::new(&self.cfg, &self.cfg.domtree(entry)) };
 
             let mut checked_blocks = Vec::with_capacity(fdata.blocks.len());
-            for block_id in topdown_cfg {
+            for block_id in topdown_cfg.iter() {
                 let block_data = fdata.find_block(block_id.label());
                 let checked_block = self.build_block(f, block_data, regmap, vreg_meta);
                 checked_blocks.push(checked_block);
             }
+
             let new_fdata = FunctionData {
                 linkage: fdata.linkage,
                 params,
@@ -959,6 +964,29 @@ pub mod preprocessed {
                 }
             }
         }
+
+        pub(crate) fn cfg(&self) -> &ControlFlowGraph {
+            &self.cfg
+        }
+
+        pub(crate) fn entry_block_identifier_of_func(
+            &self,
+            func: ILFunction,
+        ) -> super::ILBlockIdentifier {
+            let data = &self.functions[func];
+            let label = data.blocks[data.entry_idx as usize].label;
+            super::ILBlockIdentifier(func, label)
+        }
+
+        pub(crate) fn topdown_traversal_for_func(
+            &self,
+            func: ILFunction,
+        ) -> crate::visit::DomTreeTopDown {
+            crate::visit::DomTreeTopDown::new(
+                &self.cfg,
+                &self.cfg.domtree(self.entry_block_identifier_of_func(func)),
+            )
+        }
     }
 
     use std::{
@@ -992,6 +1020,20 @@ pub mod preprocessed {
         /// Entry block is at index 0
         pub(crate) blocks: Vec<Block>,
         pub(crate) entry_idx: u32,
+    }
+    impl FunctionData {
+        pub(crate) fn get_block(&self, block: super::ILBlockIdentifier) -> &Block {
+            self.blocks
+                .iter()
+                .find(|b| b.label == block.label())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "A block named {} does not exist in function {}",
+                        block.label().unintern(),
+                        self.name.unintern(),
+                    )
+                })
+        }
     }
 
     #[derive(PartialEq, Eq, Hash, Debug, Clone)]

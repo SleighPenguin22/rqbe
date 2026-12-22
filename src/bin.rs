@@ -1,16 +1,14 @@
-use std::cell::Cell;
 use std::error::Error;
 use std::fs::read_to_string;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use librqbe::codegen::AssemblyDebugLevel;
 use librqbe::ssaify::{ControlFlowGraph, PhiNodeInsertion};
 use librqbe::target::CompilationTarget;
-use log::{LevelFilter, error, info, trace};
+use log::{LevelFilter, error, info};
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -127,6 +125,8 @@ fn thread_work(
             return Err(QBEDriverError::parse_error(err));
         }
     };
+    librqbe::opts::normalize_returns(&mut module);
+
     let cfg = match ControlFlowGraph::build(&module) {
         Ok(it) => it,
         Err(err) => {
@@ -136,25 +136,18 @@ fn thread_work(
     let pretty_cfg = cfg.dump_cfg_dot(module.ctx());
     let pretty_domtree = cfg.dump_domtree_dot(module.ctx());
     let module_immparsed = module.display_module();
+    println!("before ssa:\n\n{module_immparsed}");
+
     let mut phi_inserter = PhiNodeInsertion::new(cfg);
     let func_keys: Vec<_> = module.functions().keys().collect();
     for &f in &func_keys {
         phi_inserter.ssaify_function(f, &mut module);
     }
     let module_ssa_pretty = module.display_module();
+    let module_ssa = module.display_module();
+    println!("after ssa:\n\n{module_ssa}");
 
     // opts
-
-    for &f in &func_keys {
-        phi_inserter.dessaify_function(f, &mut module);
-    }
-    let module_dessa_pretty = module.display_module();
-
-    // let locked = LOCK_STDOUT.lock().unwrap();
-    println!("before phi\n{module_immparsed}\n\nafter phi:\n{module_dessa_pretty}");
-    // println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
-    // drop(locked);
-
     let mut errs = vec![];
     let check = librqbe::typecheck::TypeCheck::new(&module, phi_inserter.cfg(), target.as_ref())
         .check_module(&mut errs);
@@ -168,6 +161,16 @@ fn thread_work(
         }
         return Err(QBEDriverError::type_check_error(efirst));
     }
+
+    for &f in &func_keys {
+        phi_inserter.dessaify_function(f, &mut module);
+    }
+    let module_dessa_pretty = module.display_module();
+
+    // let locked = LOCK_STDOUT.lock().unwrap();
+    println!("after de-ssa:\n\n{module_dessa_pretty}");
+    // println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
+    // drop(locked);
 
     let checked = librqbe::il::preprocessed::Module::build_module(module, phi_inserter.cfg);
 

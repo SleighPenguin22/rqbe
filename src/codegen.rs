@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::il::preprocessed::VirtualRegister;
 use crate::il::{self, ILFunction};
+use crate::ssaify::ControlFlowGraph;
 use crate::target::CompilationTarget;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Default, clap::ValueEnum)]

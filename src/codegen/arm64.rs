@@ -4,6 +4,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use indexmap::IndexMap;
+use log::trace;
 
 const LINE_COMMENT_START: &str = "// ";
 use crate::{
@@ -13,7 +14,9 @@ use crate::{
         self, BinOp, CmpOp, ILFunction,
         preprocessed::{VirtualRegister, VirtualRegisterMetaData},
     },
+    ssaify::ControlFlowGraph,
     target::CompilationTarget,
+    visit,
 };
 
 impl AssemblyOutput<Arm64Asm> {
@@ -767,7 +770,7 @@ impl Arm64 {
     ) {
         match rhs {
             il::preprocessed::Operand::Vreg(virtual_register) => {
-                let src = self.regmap[&virtual_register];
+                let src = self.map_vreg(virtual_register);
                 self.generic_mov(assembly, src, dest, Self::TEMP_REG_OPERAND_A);
             }
             il::preprocessed::Operand::Global(globsymb) => {
@@ -781,6 +784,15 @@ impl Arm64 {
             }
             il::preprocessed::Operand::ConstFloat(constval) => {
                 assembly.emit_instr(Arm64Asm::Mov32 { dest, n: constval });
+            }
+        }
+    }
+
+    fn map_vreg(&mut self, virtual_register: VirtualRegister) -> Register {
+        match self.regmap.get(&virtual_register) {
+            Some(reg) => *reg,
+            None => {
+                panic!("no mapped register for vreg {virtual_register:?}")
             }
         }
     }
@@ -909,10 +921,15 @@ impl Arm64 {
                 } else {
                     self.alloc_stack_abi(stack_offset_bytes, size_bytes)
                 };
-                self.regmap.insert(virtual_register, reg);
+                self.bind_vreg(virtual_register, reg);
                 reg
             }
         }
+    }
+
+    fn bind_vreg(&mut self, virtual_register: VirtualRegister, reg: Register) {
+        self.regmap.insert(virtual_register, reg);
+        trace!("binding {virtual_register:?} : {reg}")
     }
 }
 impl CodeGenBackendTrait for Arm64 {
@@ -1113,9 +1130,12 @@ impl CodeGenBackendTrait for Arm64 {
         }
         let idx: usize = assembly.create_stackframe_backpatch(func);
 
-        for block in &fdata.blocks {
+        let topdown = ctx.topdown_traversal_for_func(func);
+        for b in topdown.iter() {
+            let block = fdata.get_block(b);
             self.emit_block(assembly, func, ctx, block, &mut stack_offset_bytes);
         }
+
         assembly.backpatch_stackframe(idx, func, stack_offset_bytes);
     }
     fn emit_module(

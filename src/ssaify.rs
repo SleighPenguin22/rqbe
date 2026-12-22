@@ -145,6 +145,7 @@ impl EmitCFGEvents for il::ILInstruction {
                 a.emit_cfg_events(sink);
                 b.emit_cfg_events(sink);
             }
+            ILInstruction::Unop(_, arg) => arg.emit_cfg_events(sink),
             _ => {}
         }
     }
@@ -363,7 +364,7 @@ impl ControlFlowGraph {
         self.def_uses[&block]
             .iter()
             .filter_map(|event| match event {
-                CFGSymbolEvent::LiveUseTemp(t) | CFGSymbolEvent::NonLiveUseTemp(t) => Some(t),
+                CFGSymbolEvent::LiveUseTemp(t) => Some(t),
                 _ => None,
             })
             .copied()
@@ -512,7 +513,7 @@ impl ILTemp {
     fn rename_rhs_use(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
         // dbg!(&stacks);
         let name = self.name();
-        stacks.entry(self.name()).or_insert((0, vec![]));
+        stacks.entry(self.name()).or_insert((1, vec![0]));
 
         let top = match stacks
             .get(&name)
@@ -550,7 +551,7 @@ impl ILTemp {
     }
 
     fn rename_lhs_def(&mut self, stacks: &mut HashMap<StringKey, (u32, Vec<u32>)>) {
-        stacks.entry(self.name()).or_insert((1, vec![]));
+        stacks.entry(self.name()).or_insert((1, vec![0]));
         // dbg!(&stacks, self.name().unintern());
         let count = stacks[&self.name()].0;
         self.number(count);
@@ -1036,6 +1037,15 @@ impl PhiNodeInsertion {
                     if meta[&frontier_block].live_in.contains(&var) {
                         let preds = self.cfg.get_predecessors(frontier_block);
                         push_var_into_phinode(assigned_typ, var, preds, block);
+                        self.set_has_already(meta, frontier_block, itercount);
+                        if meta[&frontier_block].node_work >= itercount {
+                            continue;
+                        }
+                        self.set_node_work(meta, frontier_block, itercount);
+                        if worklist.contains(&frontier_block) {
+                            continue;
+                        }
+                        worklist.push_back(frontier_block);
                     } else {
                         // trace!(
                         //     "var `{}` dead after {}",
@@ -1043,15 +1053,6 @@ impl PhiNodeInsertion {
                         //     frontier_block.label().unintern()
                         // );
                     }
-                    self.set_has_already(meta, frontier_block, itercount);
-                    if meta[&frontier_block].node_work >= itercount {
-                        continue;
-                    }
-                    self.set_node_work(meta, frontier_block, itercount);
-                    if worklist.contains(&frontier_block) {
-                        continue;
-                    }
-                    worklist.push_back(frontier_block);
                 }
             }
         }
@@ -1180,6 +1181,13 @@ impl PhiNodeInsertion {
     ///
     /// After this function returns, `module` will be in pruned SSA form.
     pub fn ssaify_function(&mut self, f: ILFunction, module: &mut ILModule) {
+        if module.ctx.functions()[f]
+            .blocks
+            .iter()
+            .any(|b| !b.phis.is_empty())
+        {
+            return;
+        }
         // block state for the liveness and phi insertion algorithms
         let mut meta = HashMap::new();
         self.compute_liveness(module, f, &mut meta);

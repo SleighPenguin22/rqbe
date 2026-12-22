@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+use clap::builder::MapValueParser;
+use log::trace;
+
 use crate::{
     StringKey,
     il::{ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
@@ -12,6 +15,10 @@ use crate::{
 pub struct UniqueTemp(ILFunction, StringKey, u32);
 
 impl UniqueTemp {
+    pub fn new(ilfunction: ILFunction, string_key: StringKey, number: u32) -> Self {
+        Self(ilfunction, string_key, number)
+    }
+
     pub const fn func(self) -> ILFunction {
         self.0
     }
@@ -145,6 +152,17 @@ pub enum TypeCheckError {
         Consider changing the declaration type of `main` to have type `Zero`"
     )]
     InvalidMainReturnType(ILType),
+
+    #[error(
+        "functions called `main` must return an integer type or the `Zero` type, \
+        but the return-value {operand:?} has type {received}.\
+        \n\
+        Consider returning a value of type Zero, I8, I16, I32 or I64."
+    )]
+    InvalidMainReturnValue {
+        operand: ILOperand,
+        received: ILType,
+    },
 }
 
 pub struct TypeCheck<'m> {
@@ -206,15 +224,20 @@ impl<'m> TypeCheck<'m> {
         );
         for block in topdown.iter() {
             let block = self.ctx.get_block(block);
+            for phi in &block.phis {
+                let assignee = self.temp_check_ssa(func, phi.assignee, err_sink)?;
+                self.bind_temp(assignee, phi.typ);
+            }
             for item in &block.items {
-                self.check_item(func, item, err_sink)?;
+                self.check_item_assignees(func, item, err_sink)?;
+                self.check_item_operands(func, item, err_sink)?;
             }
             self.check_terminator(func, sig_returns, func_data, block, err_sink)?;
         }
         for block in topdown.iter() {
             let block = self.ctx.get_block(block);
             for phi in &block.phis {
-                self.check_phi(func, phi, err_sink)?;
+                self.check_phi_operands(func, phi, err_sink)?;
             }
         }
         Ok(())
@@ -252,26 +275,24 @@ impl<'m> TypeCheck<'m> {
     ) -> Result<(), &'e TypeCheckError> {
         for (typ, param) in sig.param_types.iter().zip(sig.param_temporaries.iter()) {
             let param = self.temp_check_ssa(func, *param, recoverable_errors)?;
-            self.binding_types.insert(param, typ.base);
+            self.bind_temp(param, typ.base());
         }
         Ok(())
     }
 
-    fn check_phi<'e>(
+    fn check_phi_operands<'e>(
         &mut self,
         func: ILFunction,
         phi: &crate::il::ILPhiNode,
         recoverable_errors: &'e mut Vec<TypeCheckError>,
     ) -> Result<(), &'e TypeCheckError> {
-        let assignee = self.temp_check_ssa(func, phi.assignee, recoverable_errors)?;
-        self.binding_types.insert(assignee, phi.typ);
         for (_, inbound) in &phi.incoming {
             self.compare_operand_type(func, *inbound, phi.typ, recoverable_errors)?;
         }
         Ok(())
     }
 
-    fn check_item<'e>(
+    fn check_item_operands<'e>(
         &mut self,
         func: ILFunction,
         item: &crate::il::ILBlockItem,
@@ -281,13 +302,13 @@ impl<'m> TypeCheck<'m> {
             crate::il::ILBlockItem::Call(ILCall { assignee, .. }) => {
                 if let Some((assignee, typ)) = assignee {
                     let assignee = self.temp_check_ssa(func, *assignee, err_sink)?;
-                    self.binding_types.insert(assignee, *typ);
+                    self.bind_temp(assignee, *typ);
                 }
                 todo!("check arguments")
             }
-            crate::il::ILBlockItem::AssignInstr(iltemp, iltype, ilinstruction) => {
+            crate::il::ILBlockItem::AssignInstr(iltemp, typ, ilinstruction) => {
                 let assignee = self.temp_check_ssa(func, *iltemp, err_sink)?;
-                self.binding_types.insert(assignee, *iltype);
+                self.bind_temp(assignee, *typ);
                 self.check_instruction(func, assignee, *ilinstruction, err_sink)?;
             }
             crate::il::ILBlockItem::Store {
@@ -299,6 +320,15 @@ impl<'m> TypeCheck<'m> {
             }
         }
         Ok(())
+    }
+
+    fn bind_temp(&mut self, assignee: UniqueTemp, typ: ILType) {
+        trace!(
+            "binding {}.{}: {typ:?}",
+            assignee.name().unintern(),
+            assignee.number()
+        );
+        self.binding_types.insert(assignee, typ);
     }
 
     fn check_terminator<'e>(
@@ -320,19 +350,21 @@ impl<'m> TypeCheck<'m> {
             }
             (crate::il::ILTerminator::Return, FunctionKind::Regular) => {
                 if func_data.signature.returns.base != ILType::Zero {
-                    return self.sink_error(
-                        TypeCheckError::MismatchedReturnValue {
-                            func_name: func_data.name.unintern(),
-                            expected: func_data.signature.returns.base,
-                            received: ILType::Zero,
-                        },
-                        err_sink,
-                    );
+                    return self
+                        .sink_error(
+                            TypeCheckError::MismatchedReturnValue {
+                                func_name: func_data.name.unintern(),
+                                expected: func_data.signature.returns.base,
+                                received: ILType::Zero,
+                            },
+                            err_sink,
+                        )
+                        .map(|_| ());
                 }
             }
             (crate::il::ILTerminator::Return, FunctionKind::Main) => {}
             (crate::il::ILTerminator::ReturnVal(return_value), FunctionKind::Main) => {
-                self.compare_func_return_types(func, return_value, ILType::I8, err_sink)?;
+                self.compare_main_func_return_types(func, return_value, err_sink)?;
             }
             _ => {}
         };
@@ -389,7 +421,7 @@ impl<'m> TypeCheck<'m> {
                 if received == expected {
                     Ok(())
                 } else {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::InvalidOperandType {
                             func_name,
                             operand,
@@ -407,7 +439,7 @@ impl<'m> TypeCheck<'m> {
                 if received_global_size >= self.ctx.size_bytes_of_type(expected) {
                     Ok(())
                 } else {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::InvalidGlobalUsage {
                             func_name,
                             operand,
@@ -424,7 +456,7 @@ impl<'m> TypeCheck<'m> {
             ILOperand::ConstInt(_) => match expected {
                 ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64 => Ok(()),
                 _ => {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::InvalidOperandType {
                             func_name,
                             operand,
@@ -441,7 +473,7 @@ impl<'m> TypeCheck<'m> {
                 if let ILType::F32 = expected {
                     Ok(())
                 } else {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::InvalidOperandType {
                             func_name,
                             operand,
@@ -458,7 +490,7 @@ impl<'m> TypeCheck<'m> {
                 if let ILType::F32 = expected {
                     Ok(())
                 } else {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::InvalidOperandType {
                             func_name,
                             operand,
@@ -490,11 +522,11 @@ impl<'m> TypeCheck<'m> {
     }
 
     /// Sink an error into `err_sink`
-    fn sink_error<'e, T>(
+    fn sink_error<'e>(
         &self,
         err: TypeCheckError,
         err_sink: &'e mut Vec<TypeCheckError>,
-    ) -> Result<T, &'e TypeCheckError> {
+    ) -> Result<!, &'e TypeCheckError> {
         Err(err_sink.push_mut(err))
     }
 
@@ -516,7 +548,7 @@ impl<'m> TypeCheck<'m> {
             ILOperand::ConstInt(_) => match func_returns {
                 ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64 => func_returns,
                 _ => {
-                    let _nonfatal = self.sink_error::<()>(
+                    let _nonfatal = self.sink_error(
                         TypeCheckError::MismatchedReturnValue {
                             func_name,
                             expected: func_returns,
@@ -544,28 +576,34 @@ impl<'m> TypeCheck<'m> {
             }
         };
         match (func_returns, value_typ) {
-            (ILType::Zero, received) => self.sink_error(
-                TypeCheckError::UnexpectedNonZeroReturnvalue {
-                    func_name,
-                    received,
-                },
-                err_sink,
-            ),
-            (expected, ILType::Zero) => self.sink_error(
-                TypeCheckError::UnexpectedZeroReturnvalue {
-                    func_name,
-                    expected,
-                },
-                err_sink,
-            ),
-            (expected, received) if expected != received => self.sink_error(
-                TypeCheckError::MismatchedReturnValue {
-                    func_name,
-                    expected,
-                    received,
-                },
-                err_sink,
-            ),
+            (ILType::Zero, received) => self
+                .sink_error(
+                    TypeCheckError::UnexpectedNonZeroReturnvalue {
+                        func_name,
+                        received,
+                    },
+                    err_sink,
+                )
+                .map(|_| ()),
+            (expected, ILType::Zero) => self
+                .sink_error(
+                    TypeCheckError::UnexpectedZeroReturnvalue {
+                        func_name,
+                        expected,
+                    },
+                    err_sink,
+                )
+                .map(|_| ()),
+            (expected, received) if expected != received => self
+                .sink_error(
+                    TypeCheckError::MismatchedReturnValue {
+                        func_name,
+                        expected,
+                        received,
+                    },
+                    err_sink,
+                )
+                .map(|_| ()),
             _ => Ok(()),
         }
     }
@@ -614,7 +652,13 @@ impl<'m> TypeCheck<'m> {
                     self.compare_operand_type(func, arg, assignee_typ, err_sink)
                 }
                 crate::il::UnOp::Alloc4 | crate::il::UnOp::Alloc8 | crate::il::UnOp::Alloc16 => {
-                    self.require_assignee_integer(func, assignee, assignee_typ, instr, err_sink);
+                    let _nonfatal = self.require_assignee_integer(
+                        func,
+                        assignee,
+                        assignee_typ,
+                        instr,
+                        err_sink,
+                    );
                     self.require_operand_typ(func, arg, self.target.type_long(), err_sink)?;
                     Ok(())
                 }
@@ -637,6 +681,79 @@ impl<'m> TypeCheck<'m> {
             },
         }
     }
+
+    fn compare_main_func_return_types<'e>(
+        &self,
+        func: ILFunction,
+        return_value: ILOperand,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        let func_name = self.ctx.get_func_name(func).unintern();
+        match return_value {
+            ILOperand::Temp(temp) => {
+                let unique = self.temp_check_ssa(func, temp, err_sink)?;
+                let value_typ = self.get_temp_typ(unique);
+                if value_typ.is_integer() || value_typ.is_zero() {
+                    return Ok(());
+                } else {
+                    self.sink_error(
+                        TypeCheckError::InvalidMainReturnValue {
+                            operand: return_value,
+                            received: value_typ,
+                        },
+                        err_sink,
+                    )?;
+                }
+            }
+            ILOperand::Global(_string_key) => todo!(),
+            ILOperand::ConstInt(_) => return Ok(()),
+
+            ILOperand::ConstSingle(_) => {
+                self.sink_error(
+                    TypeCheckError::InvalidMainReturnValue {
+                        operand: return_value,
+                        received: ILType::F32,
+                    },
+                    err_sink,
+                )?;
+            }
+            ILOperand::ConstDouble(_) => {
+                self.sink_error(
+                    TypeCheckError::InvalidMainReturnValue {
+                        operand: return_value,
+                        received: ILType::F64,
+                    },
+                    err_sink,
+                )?;
+            }
+        };
+    }
+
+    fn check_item_assignees<'e>(
+        &mut self,
+        func: ILFunction,
+        item: &crate::il::ILBlockItem,
+        err_sink: &'e mut Vec<TypeCheckError>,
+    ) -> Result<(), &'e TypeCheckError> {
+        match item {
+            crate::il::ILBlockItem::Call(ILCall { assignee, .. }) => {
+                if let Some((assignee, typ)) = assignee {
+                    let assignee = self.temp_check_ssa(func, *assignee, err_sink)?;
+                    self.bind_temp(assignee, *typ);
+                }
+            }
+            crate::il::ILBlockItem::AssignInstr(iltemp, typ, ilinstruction) => {
+                let assignee = self.temp_check_ssa(func, *iltemp, err_sink)?;
+                self.bind_temp(assignee, *typ);
+            }
+            crate::il::ILBlockItem::Store {
+                as_type,
+                value,
+                address,
+            } => {}
+        }
+        Ok(())
+    }
 }
 impl TypeCheck<'_> {
     fn require_assignee_typ<'e>(
@@ -654,7 +771,7 @@ impl TypeCheck<'_> {
             if received_typ.is_integer() {
                 Ok(())
             } else {
-                self.sink_error(
+                let _nonfatal = self.sink_error(
                     TypeCheckError::NonIntegerAssignee {
                         func_name,
                         unique_temp_name,
@@ -663,13 +780,14 @@ impl TypeCheck<'_> {
                         instr,
                     },
                     err_sink,
-                )
+                );
+                Ok(())
             }
         } else {
             if expected_typ == received_typ {
                 Ok(())
             } else {
-                self.sink_error(
+                let _nonfatal = self.sink_error(
                     TypeCheckError::InvalidAssignment {
                         func_name,
                         unique_temp_name,
@@ -678,7 +796,8 @@ impl TypeCheck<'_> {
                         received: received_typ,
                     },
                     err_sink,
-                )
+                );
+                Ok(())
             }
         }
     }
@@ -705,7 +824,7 @@ impl TypeCheck<'_> {
                     received: received_typ,
                 },
                 err_sink,
-            )
+            )?;
         }
     }
 
@@ -733,6 +852,7 @@ impl TypeCheck<'_> {
                         },
                         err_sink,
                     )
+                    .map(|_| ())
                 }
             }
             ILOperand::Global(string_key) => todo!(),
@@ -749,6 +869,7 @@ impl TypeCheck<'_> {
                         },
                         err_sink,
                     )
+                    .map(|_| ())
                 }
             }
             ILOperand::ConstSingle(_) => {
@@ -764,6 +885,7 @@ impl TypeCheck<'_> {
                         },
                         err_sink,
                     )
+                    .map(|_| ())
                 }
             }
             ILOperand::ConstDouble(_) => {
@@ -779,6 +901,7 @@ impl TypeCheck<'_> {
                         },
                         err_sink,
                     )
+                    .map(|_| ())
                 }
             }
         }
@@ -796,37 +919,40 @@ impl TypeCheck<'_> {
                 let received = self.get_temp_typ(unique);
                 match received {
                     ILType::I8 | ILType::I16 | ILType::I32 | ILType::I64 => Ok(()),
-                    _ => {
-                        let _nonfatal = self.sink_error::<()>(
+                    _ => self
+                        .sink_error(
                             TypeCheckError::NonIntegerOperand {
                                 func_name,
                                 operand,
                                 received,
                             },
                             err_sink,
-                        );
-                        Ok(())
-                    }
+                        )
+                        .map(|_| ()),
                 }
             }
             ILOperand::Global(string_key) => todo!(),
             ILOperand::ConstInt(_) => Ok(()),
-            ILOperand::ConstSingle(_) => self.sink_error(
-                TypeCheckError::NonIntegerOperand {
-                    func_name,
-                    operand,
-                    received: ILType::F32,
-                },
-                err_sink,
-            ),
-            ILOperand::ConstDouble(_) => self.sink_error(
-                TypeCheckError::NonIntegerOperand {
-                    func_name,
-                    operand,
-                    received: ILType::F64,
-                },
-                err_sink,
-            ),
+            ILOperand::ConstSingle(_) => self
+                .sink_error(
+                    TypeCheckError::NonIntegerOperand {
+                        func_name,
+                        operand,
+                        received: ILType::F32,
+                    },
+                    err_sink,
+                )
+                .map(|_| ()),
+            ILOperand::ConstDouble(_) => self
+                .sink_error(
+                    TypeCheckError::NonIntegerOperand {
+                        func_name,
+                        operand,
+                        received: ILType::F64,
+                    },
+                    err_sink,
+                )
+                .map(|_| ()),
         }
     }
 }
