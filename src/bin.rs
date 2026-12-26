@@ -5,12 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use librqbe::codegen::AssemblyDebugLevel;
+use librqbe::codegen::DebugInfoLevel;
 use librqbe::ssaify::{ControlFlowGraph, PhiNodeInsertion};
 use librqbe::target::CompilationTarget;
 use log::{LevelFilter, error, info};
-
-type DynResult<T> = Result<T, Box<dyn Error>>;
 
 macro_rules! recast_boxdyn_err {
     (file $infile:expr, $e:expr) => {
@@ -45,7 +43,7 @@ struct Cli {
     #[clap(short = 'o')]
     outfile: Option<PathBuf>,
     #[clap(long = "dbginfo", default_value = "none")]
-    dbginfo: AssemblyDebugLevel,
+    dbginfo: DebugInfoLevel,
 
     #[clap(short = 'd',action = clap::ArgAction::Count, help = "logging verbosity")]
     logging_verbosity: u8,
@@ -55,17 +53,6 @@ struct Cli {
 }
 
 impl Cli {
-    fn outfile(&self) -> PathBuf {
-        self.outfile
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from("out.s"))
-    }
-
-    fn infiles(&self) -> &[PathBuf] {
-        &self.infiles
-    }
-
     fn logging_verbosity(&self) -> LevelFilter {
         let mut start = LevelFilter::Off;
         for _ in 0..self.logging_verbosity {
@@ -106,6 +93,7 @@ fn thread_work(
     path: PathBuf,
     target: Arc<CompilationTarget>,
 ) -> Result<(), Box<dyn Error + Send>> {
+    let _ = ticker_number;
     let outfile = cli.outfile_for(&path);
     let s =
         read_to_string(&path).map_err(|_| QBEDriverError::file_not_found(path.to_path_buf()))?;
@@ -133,8 +121,8 @@ fn thread_work(
             return Err(QBEDriverError::invalid_temp_usage(err));
         }
     };
-    let pretty_cfg = cfg.dump_cfg_dot(module.ctx());
-    let pretty_domtree = cfg.dump_domtree_dot(module.ctx());
+    let _pretty_cfg = cfg.dump_cfg_dot(module.ctx());
+    let _pretty_domtree = cfg.dump_domtree_dot(module.ctx());
     let module_immparsed = module.display_module();
     println!("before ssa:\n\n{module_immparsed}");
 
@@ -143,14 +131,15 @@ fn thread_work(
     for &f in &func_keys {
         phi_inserter.ssaify_function(f, &mut module);
     }
-    let module_ssa_pretty = module.display_module();
+    let _module_ssa_pretty = module.display_module();
     let module_ssa = module.display_module();
     println!("after ssa:\n\n{module_ssa}");
 
     // opts
     let mut errs = vec![];
-    let check = librqbe::typecheck::TypeCheck::new(&module, phi_inserter.cfg(), target.as_ref())
-        .check_module(&mut errs);
+    let mut type_check =
+        librqbe::typecheck::TypeCheck::new(&module, phi_inserter.cfg(), target.as_ref());
+    let check = type_check.check_module(&mut errs);
     if let Err(efirst) = check {
         let efirst = efirst.clone();
         if errs.len() > 1 {
@@ -162,6 +151,8 @@ fn thread_work(
         return Err(QBEDriverError::type_check_error(efirst));
     }
 
+    let mut regmap = type_check.vreg_map();
+
     for &f in &func_keys {
         phi_inserter.dessaify_function(f, &mut module);
     }
@@ -172,7 +163,7 @@ fn thread_work(
     // println!("digraph {{\n{pretty_cfg}\n{pretty_domtree}\n}}");
     // drop(locked);
 
-    let checked = librqbe::il::preprocessed::Module::build_module(module, phi_inserter.cfg);
+    let checked = librqbe::il::lowered::Module::build_module(module, phi_inserter.cfg, &mut regmap);
 
     let mut backend = librqbe::codegen::select_backend(Arc::clone(&target))
         .map_err(QBEDriverError::unsupported_target)?;
