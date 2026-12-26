@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 target-lexicon = { version = "0.13.6", features = ["std"] }
-keyvec = {path="../keyvec"}
+keyvec = {path="../keyvec", features = ["arbitrary", "std"]}
 thiserror = "2.0.21"
 strum = { version = "0.28.0", features = ["derive"] }
 petgraph = { version = "0.8.3", features = ["rayon"] }
@@ -14,6 +14,7 @@ simplelog = { version = "0.12.2", default-features = false }
 rayon = "1.12.0"
 indexmap = { version = "2.15.0", features = ["rayon"] }
 clap = { version = "4.6.10", features = ["derive"] }
+arbitrary = { version = "1.5.0", features = ["derive"], optional = true }
 
 [lib]
 name = "librqbe"
@@ -23,6 +24,9 @@ path = "src/lib.rs"
 name = "rqbe"
 path = "src/bin.rs"
 
+[features]
+default = ["arbitrary"]
+arbitrary = ["dep:arbitrary"]
 
 [profile.release]
 debug = true
