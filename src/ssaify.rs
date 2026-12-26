@@ -339,6 +339,13 @@ impl ControlFlowGraph {
         // cache the result
         self.domfrontiers.insert(x, domfrontier);
     }
+    fn domfrontier_of_mut(&mut self, block: ILBlockIdentifier) -> &mut HashSet<ILBlockIdentifier> {
+        self.domfrontiers.entry(block).or_default()
+    }
+    fn domfrontier_of(&mut self, block: ILBlockIdentifier) -> &HashSet<ILBlockIdentifier> {
+        self.domfrontiers.entry(block).or_default()
+    }
+
     pub fn domtree(
         &self,
         root: ILBlockIdentifier,
@@ -1026,10 +1033,17 @@ impl PhiNodeInsertion {
             }
             while let Some(defining_block) = worklist.pop_front() {
                 let assigned_typ = assigned_typ.unwrap();
-                let df_x = self.cfg.domfrontiers[&defining_block].clone();
+                // debug_assert!(
+                //     self.cfg.domfrontiers.contains_key(&defining_block),
+                //     "DF of {:?}::{} not yet computed",
+                //     defining_block.func(),
+                //     defining_block.label().unintern()
+                // );
+                let df_x = self.cfg.domfrontier_of(defining_block).clone();
                 for frontier_block in df_x {
                     // have we processed this block in this iteration already?
                     if self.meta_of(meta, frontier_block).has_already >= itercount {
+                        // if so, no need to redo the computations
                         continue;
                     }
                     let block = module.get_block_mut(frontier_block);

@@ -22,13 +22,12 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::il::preprocessed::VirtualRegister;
+use crate::il::lowered::VirtualRegister;
 use crate::il::{self, ILFunction};
-use crate::ssaify::ControlFlowGraph;
 use crate::target::CompilationTarget;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Default, clap::ValueEnum)]
-pub enum AssemblyDebugLevel {
+pub enum DebugInfoLevel {
     None,
     #[default]
     Info,
@@ -40,12 +39,12 @@ pub enum AssemblyDebugLevel {
 /// threshold
 pub struct AssemblyOutput<Asm: Display> {
     buffer: Vec<Asm>,
-    pub debug_level: AssemblyDebugLevel,
+    pub debug_level: DebugInfoLevel,
 }
 
 impl<Asm: Display> AssemblyOutput<Asm> {
     /// Instantiate a new assembly buffer
-    pub fn new(debug_level: AssemblyDebugLevel) -> Self {
+    pub fn new(debug_level: DebugInfoLevel) -> Self {
         Self {
             buffer: Vec::new(),
             debug_level,
@@ -110,9 +109,9 @@ pub trait CodeGenBackendTrait {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
+        ctx: &il::lowered::Module,
         assignee: VirtualRegister,
-        instr: il::preprocessed::Instruction,
+        instr: il::lowered::Instruction,
         stack_offset_bytes: &mut u32,
     );
     /// lower a block terminator, which in most cases is some kind of branch
@@ -120,8 +119,8 @@ pub trait CodeGenBackendTrait {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
-        terminator: il::preprocessed::Terminator,
+        ctx: &il::lowered::Module,
+        terminator: il::lowered::Terminator,
         stack_offset_bytes: &mut u32,
     );
     /// Emit all instructions within a block, including the declaration of its label
@@ -129,8 +128,8 @@ pub trait CodeGenBackendTrait {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
-        block_data: &il::preprocessed::Block,
+        ctx: &il::lowered::Module,
+        block_data: &il::lowered::Block,
         stack_offset_bytes: &mut u32,
     );
     /// Emit all blocks within a function
@@ -138,7 +137,7 @@ pub trait CodeGenBackendTrait {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
+        ctx: &il::lowered::Module,
     );
 
     /// Emit all items in a module.
@@ -146,8 +145,8 @@ pub trait CodeGenBackendTrait {
     /// This is currently limited to just its functions
     fn emit_module(
         &mut self,
-        module: crate::il::preprocessed::Module,
-        debug_level: AssemblyDebugLevel,
+        module: crate::il::lowered::Module,
+        debug_level: DebugInfoLevel,
     ) -> AssemblyOutput<Self::BackendAsm>;
 }
 
@@ -164,11 +163,7 @@ pub enum CodeGenBackend {
 
 impl CodeGenBackend {
     /// Let the given backend emit the assembly of a module
-    pub fn emit(
-        &mut self,
-        module: il::preprocessed::Module,
-        debug_level: AssemblyDebugLevel,
-    ) -> String {
+    pub fn emit(&mut self, module: il::lowered::Module, debug_level: DebugInfoLevel) -> String {
         match self {
             CodeGenBackend::Arm64(arm64) => arm64.emit_module(module, debug_level).to_string(),
         }

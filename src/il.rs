@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 
+use arbitrary::Arbitrary;
 use keyvec::{KeySet, KeyVec, internkey};
+
+mod fuzz;
 
 use crate::StringKey;
 
 internkey!(ILGlobal);
 
 internkey!(ILFunction);
+
 internkey!(ILDataLayoutKey);
 
 internkey!(SSATemporary);
@@ -247,6 +251,7 @@ pub enum ILTerminator {
     #[default]
     FallThrough,
 }
+impl ILTerminator {}
 
 impl ILInstruction {
     fn imm_i64(n: u64) -> ILInstruction {
@@ -327,7 +332,7 @@ pub enum ILInstruction {
     Binop(BinOp, ILOperand, ILOperand),
     Unop(UnOp, ILOperand),
 }
-#[derive(Debug, Hash, PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, Hash, PartialEq, Eq, Copy, Clone, Arbitrary)]
 pub enum CmpOp {
     Eq,
     Ge,
@@ -370,7 +375,7 @@ impl std::fmt::Display for CmpOp {
     }
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, Hash, PartialEq, Eq, Copy, Clone, Arbitrary)]
 pub enum BinOp {
     Add,
     Sub,
@@ -451,8 +456,6 @@ impl std::fmt::Display for ILOperand {
         write!(f, "{s}")
     }
 }
-
-impl ILOperand {}
 
 /// A symbol that can be assigned to, which can exist in SSA or non-SSA form.
 ///
@@ -652,7 +655,7 @@ impl ILFunctionData {
             .binary_search_by(|probe| probe.label.cmp(&needle))
             .ok()
     }
-    fn sort_blocks_by_label(blocks: &mut [ILBlockData]) {
+    pub(crate) fn sort_blocks_by_label(blocks: &mut [ILBlockData]) {
         blocks.sort_by_key(|a| a.label);
     }
 
@@ -661,7 +664,17 @@ impl ILFunctionData {
         &self.blocks[idx]
     }
     pub(crate) fn find_block_mut(&mut self, label: StringKey) -> &mut ILBlockData {
-        let idx = Self::find_block_idx(label, &self.blocks).unwrap();
+        let idx = Self::find_block_idx(label, &self.blocks).unwrap_or_else(|| {
+            panic!(
+                "could not find label {:?} in {}, blocks are {:?}",
+                (label, label.unintern()),
+                self.name.unintern(),
+                self.blocks
+                    .iter()
+                    .map(|b| (b.label, b.label.unintern()))
+                    .collect::<Vec<_>>()
+            )
+        });
         &mut self.blocks[idx]
     }
     pub fn convert_fallthrough_to_jumps(&mut self) -> Result<(), ()> {
@@ -677,7 +690,7 @@ impl ILFunctionData {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Arbitrary)]
 pub enum ILLinkage {
     #[default]
     Export,
@@ -696,7 +709,10 @@ pub enum ILLinkage {
 #[macro_use]
 pub mod builder;
 
-pub mod preprocessed {
+/// A module in SSA-form where temporaries are replaced by virtual registers.
+///
+/// This module is where the optimization passes occur.
+pub mod lowered {
     #[derive(PartialEq, Eq, Copy, Clone, Hash, PartialOrd, Ord)]
     #[repr(transparent)]
     pub struct VirtualRegister(u32);
@@ -708,6 +724,11 @@ pub mod preprocessed {
         }
     }
     static CURRENT_VREG: AtomicU32 = AtomicU32::new(0);
+    impl VirtualRegister {
+        pub fn fresh() -> Self {
+            fresh_virtual_reg()
+        }
+    }
     /// generate a fresh virtual register
     fn fresh_virtual_reg() -> VirtualRegister {
         let cur = CURRENT_VREG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -731,21 +752,47 @@ pub mod preprocessed {
 
     type RegMap = BTreeMap<UniqueTemp, VirtualRegister>;
 
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::atomic::AtomicU32,
+    };
+
+    use arbitrary::Arbitrary;
+    use indexmap::IndexMap;
+    use keyvec::{KeyVec, internkey};
+    use petgraph::unionfind::UnionFind;
+
+    use crate::{
+        StringKey,
+        il::{ILABITyp, ILFunction, ILGlobal, ILLinkage, ILType},
+        ssaify::ControlFlowGraph,
+        typecheck::UniqueTemp,
+    };
+
+    pub struct Module {
+        pub(crate) functions: KeyVec<ILFunction, FunctionData>,
+        globals: KeyVec<ILGlobal, DataDefinition>,
+        vreg_types: HashMap<VirtualRegister, ILType>,
+        cfg: ControlFlowGraph,
+    }
     impl Module {
         fn get_vreg_of(&self, unique: UniqueTemp, regmap: &mut RegMap) -> VirtualRegister {
             *regmap.entry(unique).or_insert_with(fresh_virtual_reg)
         }
 
-        pub fn build_module(module: super::ILModule, cfg: ControlFlowGraph) -> Self {
+        pub fn build_module(
+            module: super::ILModule,
+            cfg: ControlFlowGraph,
+            regmap: &mut RegMap,
+        ) -> Self {
             let s = Self {
                 functions: KeyVec::new(),
                 globals: KeyVec::new(),
                 vreg_types: HashMap::new(),
                 cfg,
             };
-            let mut regmap = BTreeMap::new();
             let mut vreg_meta = IndexMap::new();
-            s.build(module, &mut regmap, &mut vreg_meta)
+            s.build(module, regmap, &mut vreg_meta)
         }
 
         fn build(
@@ -989,27 +1036,6 @@ pub mod preprocessed {
         }
     }
 
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::atomic::AtomicU32,
-    };
-
-    use indexmap::IndexMap;
-    use keyvec::{KeyVec, internkey};
-
-    use crate::{
-        StringKey,
-        il::{ILABITyp, ILFunction, ILGlobal, ILLinkage, ILType},
-        ssaify::ControlFlowGraph,
-        typecheck::UniqueTemp,
-    };
-
-    pub struct Module {
-        pub(crate) functions: KeyVec<ILFunction, FunctionData>,
-        globals: KeyVec<ILGlobal, DataDefinition>,
-        vreg_types: HashMap<VirtualRegister, ILType>,
-        cfg: ControlFlowGraph,
-    }
     #[derive(PartialEq, Eq, Hash, Debug, Clone)]
     pub struct FunctionData {
         // pub(crate) attributes: ILAttributes,
@@ -1017,7 +1043,6 @@ pub mod preprocessed {
         pub(crate) params: Vec<(ILABITyp, VirtualRegister)>,
         pub(crate) returns: ILABITyp,
         pub(crate) name: StringKey,
-        /// Entry block is at index 0
         pub(crate) blocks: Vec<Block>,
         pub(crate) entry_idx: u32,
     }
@@ -1033,6 +1058,10 @@ pub mod preprocessed {
                         self.name.unintern(),
                     )
                 })
+        }
+
+        fn do_function_constfold(&self, unionfind: &mut UnionFind<VirtualRegister>) {
+            for b in &self.blocks {}
         }
     }
 
@@ -1150,6 +1179,14 @@ pub mod preprocessed {
         ConstFloat(u32),
         ConstDouble(u64),
     }
+    impl Operand {
+        fn as_vreg(self) -> Option<VirtualRegister> {
+            match self {
+                Self::Vreg(v) => Some(v),
+                _ => None,
+            }
+        }
+    }
 
     #[derive(PartialEq, Eq, Hash, Debug, Clone, Copy)]
     pub enum Terminator {
@@ -1160,6 +1197,6 @@ pub mod preprocessed {
         Jnz(Operand, StringKey, StringKey),
     }
 
-    #[derive(PartialEq, Eq, Hash, Debug, Clone)]
+    #[derive(PartialEq, Eq, Hash, Debug, Clone, Arbitrary)]
     pub struct DataDefinition {}
 }

@@ -1,11 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use clap::builder::MapValueParser;
 use log::trace;
 
 use crate::{
     StringKey,
-    il::{ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType},
+    il::{
+        ILCall, ILFunction, ILInstruction, ILModule, ILOperand, ILTemp, ILType,
+        lowered::VirtualRegister,
+    },
     ssaify::ControlFlowGraph,
     target::CompilationTarget,
     visit,
@@ -164,11 +166,16 @@ pub enum TypeCheckError {
         received: ILType,
     },
 }
-
+/// The structure that walks the CFG and typechecks all definitions and uses of temps,
+/// globals etc
+///
+/// This structure also performs vreg-mapping since that must otherwise be done in a whole
+/// separate pass, call it high-level loop-fusion if you will.
 pub struct TypeCheck<'m> {
     ctx: &'m ILModule,
     cfg: &'m ControlFlowGraph,
     binding_types: HashMap<UniqueTemp, ILType>,
+    vreg_map: BTreeMap<UniqueTemp, VirtualRegister>,
     target: &'m CompilationTarget,
 }
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +193,7 @@ impl<'m> TypeCheck<'m> {
         Self {
             ctx,
             binding_types: HashMap::new(),
+            vreg_map: BTreeMap::new(),
             cfg,
             target,
         }
@@ -259,7 +267,6 @@ impl<'m> TypeCheck<'m> {
                         TypeCheckError::InvalidMainReturnType(sig.returns.base()),
                         err_sink,
                     )?;
-                    Ok(FunctionKind::Main)
                 }
             }
         } else {
@@ -322,13 +329,16 @@ impl<'m> TypeCheck<'m> {
         Ok(())
     }
 
-    fn bind_temp(&mut self, assignee: UniqueTemp, typ: ILType) {
+    fn bind_temp(&mut self, unique: UniqueTemp, typ: ILType) {
+        self.binding_types.entry(unique).or_insert(typ);
+        self.vreg_map
+            .entry(unique)
+            .or_insert_with(VirtualRegister::fresh);
         trace!(
             "binding {}.{}: {typ:?}",
-            assignee.name().unintern(),
-            assignee.number()
+            unique.name().unintern(),
+            unique.number()
         );
-        self.binding_types.insert(assignee, typ);
     }
 
     fn check_terminator<'e>(
@@ -753,6 +763,10 @@ impl<'m> TypeCheck<'m> {
             } => {}
         }
         Ok(())
+    }
+
+    pub fn vreg_map(self) -> BTreeMap<UniqueTemp, VirtualRegister> {
+        self.vreg_map
     }
 }
 impl TypeCheck<'_> {

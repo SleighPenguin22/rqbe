@@ -81,6 +81,7 @@ impl NormalizeReturns {
             )),
         };
         func.blocks.push(block);
+        il::ILFunctionData::sort_blocks_by_label(&mut func.blocks);
     }
 
     fn convert_ret_to_assign_and_jmp(

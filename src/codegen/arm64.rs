@@ -9,18 +9,16 @@ use log::trace;
 const LINE_COMMENT_START: &str = "// ";
 use crate::{
     StringKey,
-    codegen::{AssemblyDebugLevel, AssemblyOutput, CodeGenBackendTrait},
+    codegen::{AssemblyOutput, CodeGenBackendTrait, DebugInfoLevel},
     il::{
         self, BinOp, CmpOp, ILFunction,
-        preprocessed::{VirtualRegister, VirtualRegisterMetaData},
+        lowered::{VirtualRegister, VirtualRegisterMetaData},
     },
-    ssaify::ControlFlowGraph,
     target::CompilationTarget,
-    visit,
 };
 
 impl AssemblyOutput<Arm64Asm> {
-    fn emit_comment(&mut self, comment: &str, level: AssemblyDebugLevel) {
+    fn emit_comment(&mut self, comment: &str, level: DebugInfoLevel) {
         if self.debug_level < level {
             return;
         }
@@ -67,7 +65,7 @@ pub enum Arm64Asm {
         function: ILFunction,
         stack_frame_size: Option<u32>,
     },
-    SysVRestoreSP {
+    SysVDestroyStackFrame {
         stack_frame_size: u32,
     },
     MovReg {
@@ -283,7 +281,7 @@ impl std::fmt::Display for Arm64Asm {
             Arm64Asm::Cbnz(cond, label) => {
                 write!(f, "cbnz {cond}, {}", label.unintern())
             }
-            Arm64Asm::SysVRestoreSP {
+            Arm64Asm::SysVDestroyStackFrame {
                 stack_frame_size: offset,
             } => {
                 if *offset == 0 {
@@ -534,7 +532,7 @@ impl Arm64 {
         }
         assembly.emit_comment(
             &format!("gmov {dest} <- {src} (via {temp})"),
-            AssemblyDebugLevel::TraceModule,
+            DebugInfoLevel::TraceModule,
         );
         let temp = self.fix_unstack_load_variable(assembly, src, temp);
         if dest.is_stack() {
@@ -547,48 +545,48 @@ impl Arm64 {
         };
         assembly.emit_comment(
             &format!("gmov {dest} <- {src} (via {temp})"),
-            AssemblyDebugLevel::TraceModule,
+            DebugInfoLevel::TraceModule,
         );
     }
 
     fn load_effective_address(
         &mut self,
         assembly: &mut AssemblyOutput<Arm64Asm>,
-        ctx: &il::preprocessed::Module,
+        ctx: &il::lowered::Module,
         dest: Register,
         typ: il::ILABITyp,
-        base_addr: il::preprocessed::Operand,
-        index: il::preprocessed::Operand,
-        member_offset: il::preprocessed::Operand,
+        base_addr: il::lowered::Operand,
+        index: il::lowered::Operand,
+        member_offset: il::lowered::Operand,
         stack_offset_bytes: &mut u32,
     ) {
         let sizeoftyp = ctx.size_bytes_of_type(typ.base());
         match (base_addr, index, member_offset) {
             (
-                il::preprocessed::Operand::ConstInt(base_addr),
-                il::preprocessed::Operand::ConstInt(index),
-                il::preprocessed::Operand::ConstInt(member_offset),
+                il::lowered::Operand::ConstInt(base_addr),
+                il::lowered::Operand::ConstInt(index),
+                il::lowered::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
             }
             (
-                il::preprocessed::Operand::Vreg(base),
-                il::preprocessed::Operand::ConstInt(index),
-                il::preprocessed::Operand::ConstInt(member_offset),
+                il::lowered::Operand::Vreg(base),
+                il::lowered::Operand::ConstInt(index),
+                il::lowered::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
             }
             (
-                il::preprocessed::Operand::Vreg(base),
-                il::preprocessed::Operand::Vreg(index),
-                il::preprocessed::Operand::ConstInt(member_offset),
+                il::lowered::Operand::Vreg(base),
+                il::lowered::Operand::Vreg(index),
+                il::lowered::Operand::ConstInt(member_offset),
             ) => {
                 todo!();
             }
             (
-                il::preprocessed::Operand::Vreg(base),
-                il::preprocessed::Operand::Vreg(index),
-                il::preprocessed::Operand::Vreg(member_offset),
+                il::lowered::Operand::Vreg(base),
+                il::lowered::Operand::Vreg(index),
+                il::lowered::Operand::Vreg(member_offset),
             ) => {
                 todo!();
             }
@@ -766,23 +764,23 @@ impl Arm64 {
         &mut self,
         assembly: &mut AssemblyOutput<Arm64Asm>,
         dest: Register,
-        rhs: il::preprocessed::Operand,
+        rhs: il::lowered::Operand,
     ) {
         match rhs {
-            il::preprocessed::Operand::Vreg(virtual_register) => {
+            il::lowered::Operand::Vreg(virtual_register) => {
                 let src = self.map_vreg(virtual_register);
                 self.generic_mov(assembly, src, dest, Self::TEMP_REG_OPERAND_A);
             }
-            il::preprocessed::Operand::Global(globsymb) => {
+            il::lowered::Operand::Global(globsymb) => {
                 assembly.emit_instr(Arm64Asm::LoadSymbol { dest, globsymb });
             }
-            il::preprocessed::Operand::ConstDouble(constval) => {
+            il::lowered::Operand::ConstDouble(constval) => {
                 assembly.emit_instr(Arm64Asm::Mov64 { dest, n: constval });
             }
-            il::preprocessed::Operand::ConstInt(constval) => {
+            il::lowered::Operand::ConstInt(constval) => {
                 self.narrowest_reg_mov_imm_int(assembly, dest, constval);
             }
-            il::preprocessed::Operand::ConstFloat(constval) => {
+            il::lowered::Operand::ConstFloat(constval) => {
                 assembly.emit_instr(Arm64Asm::Mov32 { dest, n: constval });
             }
         }
@@ -813,29 +811,29 @@ impl Arm64 {
         &mut self,
         func: il::ILFunction,
         assembly: &mut AssemblyOutput<Arm64Asm>,
-        operand: il::preprocessed::Operand,
+        operand: il::lowered::Operand,
         stack_offset_bytes: &mut u32,
     ) -> Register {
         let _ = stack_offset_bytes;
         let _ = operand;
         let _ = assembly;
         match operand {
-            il::preprocessed::Operand::Vreg(virtual_register) => {
+            il::lowered::Operand::Vreg(virtual_register) => {
                 self.devirtualize_abi_register(virtual_register, func, stack_offset_bytes, 8)
             }
-            il::preprocessed::Operand::Global(_) => {
+            il::lowered::Operand::Global(_) => {
                 self.emit_reg_copy_instruction(assembly, Self::TEMP_REG_OPERAND_A, operand);
                 Self::TEMP_REG_OPERAND_A
             }
-            il::preprocessed::Operand::ConstDouble(literal) => {
+            il::lowered::Operand::ConstDouble(literal) => {
                 self.load_imm64(assembly, Self::TEMP_LITERAL_A, literal);
                 Self::TEMP_LITERAL_A
             }
-            il::preprocessed::Operand::ConstInt(literal) => {
+            il::lowered::Operand::ConstInt(literal) => {
                 self.narrowest_reg_mov_imm_int(assembly, Self::TEMP_LITERAL_A, literal);
                 Self::TEMP_LITERAL_A
             }
-            il::preprocessed::Operand::ConstFloat(literal) => {
+            il::lowered::Operand::ConstFloat(literal) => {
                 self.load_imm32(assembly, Self::TEMP_LITERAL_A, literal);
                 Self::TEMP_LITERAL_A
             }
@@ -938,21 +936,21 @@ impl CodeGenBackendTrait for Arm64 {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: ILFunction,
-        ctx: &il::preprocessed::Module,
+        ctx: &il::lowered::Module,
         assignee: VirtualRegister,
-        instr: il::preprocessed::Instruction,
+        instr: il::lowered::Instruction,
         stack_offset_bytes: &mut u32,
     ) {
         let dest = self.devirtualize_abi_register(assignee, func, stack_offset_bytes, 8);
         match instr {
-            il::preprocessed::Instruction::Copy(operand) => {
+            il::lowered::Instruction::Copy(operand) => {
                 self.emit_reg_copy_instruction(assembly, dest, operand);
             }
-            il::preprocessed::Instruction::Load(typ, operand) => {
+            il::lowered::Instruction::Load(typ, operand) => {
                 let operand = self.emit_operand(func, assembly, operand, stack_offset_bytes);
                 self.generic_mov(assembly, operand, dest, Self::TEMP_REG_OPERAND_A);
             }
-            il::preprocessed::Instruction::Cmp(cmp_op, lhs, rhs) => {
+            il::lowered::Instruction::Cmp(cmp_op, lhs, rhs) => {
                 let cc = match cmp_op {
                     il::CmpOp::Eq => "eq",
                     il::CmpOp::Ne => "ne",
@@ -962,7 +960,7 @@ impl CodeGenBackendTrait for Arm64 {
                 let rhs = self.emit_operand(func, assembly, rhs, stack_offset_bytes);
                 todo!()
             }
-            il::preprocessed::Instruction::Binop(bin_op, lhs, rhs) => {
+            il::lowered::Instruction::Binop(bin_op, lhs, rhs) => {
                 let lhs = self.emit_operand(func, assembly, lhs, stack_offset_bytes);
 
                 let rhs = self.emit_operand(func, assembly, rhs, stack_offset_bytes);
@@ -981,10 +979,10 @@ impl CodeGenBackendTrait for Arm64 {
                 });
                 self.generic_mov(assembly, temp, dest, temp);
             }
-            il::preprocessed::Instruction::UnOp(un_op, operand) => match un_op {
+            il::lowered::Instruction::UnOp(un_op, operand) => match un_op {
                 il::UnOp::Neg => {}
                 il::UnOp::Alloc4 => {
-                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                    if let il::lowered::Operand::ConstInt(n) = operand {
                         let _offset =
                             self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 4);
                     } else {
@@ -992,7 +990,7 @@ impl CodeGenBackendTrait for Arm64 {
                     }
                 }
                 il::UnOp::Alloc8 => {
-                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                    if let il::lowered::Operand::ConstInt(n) = operand {
                         let _offset =
                             self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 8);
                     } else {
@@ -1000,7 +998,7 @@ impl CodeGenBackendTrait for Arm64 {
                     }
                 }
                 il::UnOp::Alloc16 => {
-                    if let il::preprocessed::Operand::ConstInt(n) = operand {
+                    if let il::lowered::Operand::ConstInt(n) = operand {
                         let _offset =
                             self.alloc_stack_aligned_helper(stack_offset_bytes, n as u32, 16);
                     } else {
@@ -1014,7 +1012,7 @@ impl CodeGenBackendTrait for Arm64 {
                 il::UnOp::FromF64(ilabityp) => todo!(),
                 il::UnOp::FromF32(ilabityp) => todo!(),
             },
-            il::preprocessed::Instruction::GetMemberAddr {
+            il::lowered::Instruction::GetMemberAddr {
                 typ,
                 base_addr,
                 index,
@@ -1022,7 +1020,7 @@ impl CodeGenBackendTrait for Arm64 {
             } => {
                 todo!()
             }
-            il::preprocessed::Instruction::LoadIndexed {
+            il::lowered::Instruction::LoadIndexed {
                 typ,
                 base_addr,
                 index,
@@ -1036,23 +1034,23 @@ impl CodeGenBackendTrait for Arm64 {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: ILFunction,
-        ctx: &il::preprocessed::Module,
-        terminator: il::preprocessed::Terminator,
+        ctx: &il::lowered::Module,
+        terminator: il::lowered::Terminator,
         stack_offset_bytes: &mut u32,
     ) {
         let ret_typ = ctx.functions[func].returns;
         match terminator {
-            il::preprocessed::Terminator::Jmp(ilfunction, label) => {
+            il::lowered::Terminator::Jmp(ilfunction, label) => {
                 assembly.emit_instr(Arm64Asm::Jump(label));
             }
-            il::preprocessed::Terminator::Hlt => {
+            il::lowered::Terminator::Hlt => {
                 let panic_label = crate::intern::intern_str("rQBE.halt.terminate");
                 assembly.emit_instr(Arm64Asm::Call(panic_label));
             }
-            il::preprocessed::Terminator::Ret => {
+            il::lowered::Terminator::Ret => {
                 assembly.emit_instr(Arm64Asm::Ret);
             }
-            il::preprocessed::Terminator::RetVal(operand) => {
+            il::lowered::Terminator::RetVal(operand) => {
                 if ret_typ.base.is_integer() {
                     let ret0 = self.integer_parameter_registers()[0];
                     self.emit_reg_copy_instruction(assembly, ret0, operand);
@@ -1064,12 +1062,12 @@ impl CodeGenBackendTrait for Arm64 {
                 } else {
                     todo!("MEMORY class return values")
                 }
-                assembly.emit_instr(Arm64Asm::SysVRestoreSP {
+                assembly.emit_instr(Arm64Asm::SysVDestroyStackFrame {
                     stack_frame_size: *stack_offset_bytes,
                 });
                 assembly.emit_instr(Arm64Asm::Ret);
             }
-            il::preprocessed::Terminator::Jnz(operand, taken, not_taken) => {
+            il::lowered::Terminator::Jnz(operand, taken, not_taken) => {
                 let cond = self.emit_operand(func, assembly, operand, stack_offset_bytes);
                 let cond_reg =
                     self.fix_unstack_load_variable(assembly, cond, Self::TEMP_REG_OPERAND_A);
@@ -1082,23 +1080,23 @@ impl CodeGenBackendTrait for Arm64 {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
-        block_data: &il::preprocessed::Block,
+        ctx: &il::lowered::Module,
+        block_data: &il::lowered::Block,
         stack_offset_bytes: &mut u32,
     ) {
         assembly.emit_instr(Arm64Asm::LocalLabel(block_data.label));
 
         for item in &block_data.items {
             match item {
-                il::preprocessed::BlockItem::Assign { assignee, instr } => {
+                il::lowered::BlockItem::Assign { assignee, instr } => {
                     self.emit_assign(assembly, func, ctx, *assignee, *instr, stack_offset_bytes);
                 }
-                il::preprocessed::BlockItem::Store {
+                il::lowered::BlockItem::Store {
                     value,
                     as_typ,
                     addr,
                 } => todo!(),
-                il::preprocessed::BlockItem::Call { func_name, args } => todo!(),
+                il::lowered::BlockItem::Call { func_name, args } => todo!(),
             }
         }
         self.emit_terminator(
@@ -1114,7 +1112,7 @@ impl CodeGenBackendTrait for Arm64 {
         &mut self,
         assembly: &mut AssemblyOutput<Self::BackendAsm>,
         func: il::ILFunction,
-        ctx: &il::preprocessed::Module,
+        ctx: &il::lowered::Module,
     ) {
         let mut stack_offset_bytes = 0;
         let fdata = &ctx.functions[func];
@@ -1140,8 +1138,8 @@ impl CodeGenBackendTrait for Arm64 {
     }
     fn emit_module(
         &mut self,
-        module: crate::il::preprocessed::Module,
-        debug_level: AssemblyDebugLevel,
+        module: crate::il::lowered::Module,
+        debug_level: DebugInfoLevel,
     ) -> AssemblyOutput<Arm64Asm> {
         let mut asm = AssemblyOutput::new(debug_level);
         for func in module.functions.keys() {

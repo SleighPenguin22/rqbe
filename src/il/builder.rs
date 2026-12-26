@@ -371,6 +371,10 @@ impl<'m> ILFunctionBuilder<'m> {
             Err(FunctionBuilderError::MissingSignature)
         }
     }
+
+    pub fn signature(&self) -> Option<&ILSignatureData> {
+        self.signature.as_ref()
+    }
 }
 impl<'module> ILFunctionBuilder<'module> {
     fn generate_block_label(&mut self) -> String {
@@ -435,7 +439,7 @@ impl<'module> ILFunctionBuilder<'module> {
         });
     }
 
-    fn modify_active_block_with<F: FnOnce(&mut ILBlockData)>(&mut self, f: F) {
+    pub(crate) fn modify_active_block_with<F: FnOnce(&mut ILBlockData)>(&mut self, f: F) {
         let idx = self.get_active_block_index();
         let active_block_mut = self.blocks.get_mut(idx as usize).unwrap();
         f(active_block_mut);

@@ -2,11 +2,16 @@
 #![allow(dead_code)]
 
 internkey!(StringKey);
+
 impl StringKey {
+    /// Return the `Box<str>` associated with this `StringKey`.
+    ///
+    /// Uninterns from the global
     fn unintern(self) -> Box<str> {
         crate::intern::unintern_boxstr(self)
     }
 }
+#[cfg(feature = "arbitrary")]
 pub mod il;
 pub mod parse;
 pub mod ssaify;

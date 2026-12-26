@@ -1152,13 +1152,17 @@ impl Parser {
         if let Ok(kw) = exp_tok!(self, idstr) {
             trace!("kw = {kw}");
             let base = match kw.as_ref() {
-                "w" | "I32" => self.target.type_word(),
-                "l" | "I64" => self.target.type_long(),
+                "w" => self.target.type_word(),
+                "l" => self.target.type_long(),
                 "s" | "F32" => self.target.type_single(),
                 "d" | "F64" => self.target.type_double(),
+                "I64" | "sI64" | "uI64" => ILType::I64,
+                "I32" | "sI32" | "uI32" => ILType::I32,
+                "I16" | "sI16" | "uI16" => ILType::I16,
+                "I8" | "sI8" | "uI8" => ILType::I8,
 
-                "h" | "sh" | "uh" | "I16" => self.target.type_halfword(),
-                "b" | "sb" | "ub" | "I8" => self.target.type_byte(),
+                "h" | "sh" | "uh" => self.target.type_halfword(),
+                "b" | "sb" | "ub" => self.target.type_byte(),
                 _ => {
                     self.idx = restore;
                     return Err(ParseError::UnknownKeyWord(kw));
