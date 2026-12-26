@@ -548,7 +548,7 @@ impl<'m> TypeCheck<'m> {
         err_sink: &'e mut Vec<TypeCheckError>,
     ) -> Result<(), &'e TypeCheckError> {
         let func_name = self.ctx.get_func_name(func).unintern();
-        let value_typ = match value_operand {
+        let value_typ: ILType = match value_operand {
             ILOperand::Temp(temp) => {
                 let unique = self.temp_check_ssa(func, temp, err_sink)?;
                 let value_typ = self.get_temp_typ(unique);
@@ -562,7 +562,7 @@ impl<'m> TypeCheck<'m> {
                         TypeCheckError::MismatchedReturnValue {
                             func_name,
                             expected: func_returns,
-                            received: ILType::F64,
+                            received: ILType::I32,
                         },
                         err_sink,
                     );
@@ -604,8 +604,10 @@ impl<'m> TypeCheck<'m> {
                     err_sink,
                 )
                 .map(|_| ()),
-            (expected, received) if expected != received => self
-                .sink_error(
+            (expected, received)
+                if !(expected.is_integer() && received.is_integer()) && expected != received =>
+            {
+                self.sink_error(
                     TypeCheckError::MismatchedReturnValue {
                         func_name,
                         expected,
@@ -613,7 +615,8 @@ impl<'m> TypeCheck<'m> {
                     },
                     err_sink,
                 )
-                .map(|_| ()),
+                .map(|_| ())
+            }
             _ => Ok(()),
         }
     }
