@@ -1,6 +1,7 @@
+use std::mem::DropGuard;
 use std::sync::Arc;
 
-use log::trace;
+use log::{error, info, trace};
 
 use crate::StringKey;
 use crate::il::{
@@ -216,6 +217,21 @@ pub enum ParseError {
     UnknownKeyWord(Box<str>),
     #[error("invalid escape-character `{0}`")]
     InvalidEscapeChar(char),
+    #[error("invalid instruction {0}")]
+    InvalidInstruction(Box<str>, Token),
+    #[error(
+        "invalid type specifier `{0}`:\n\
+        valid types in this context are `w`, `l`, `I32`, `I64`,\n\
+        `s`, `d`, `F32` or `F64`,\n\
+        consider using one of the valid type specifiers."
+    )]
+    ExpectedBaseType(Box<str>, Token),
+    #[error(
+        "invalid type specifier `{0}`:\n\
+        valid types in this context are `s`, `d`, `F32` or `F64`,\n\
+        consider using one of the valid type specifiers."
+    )]
+    ExpectedFloatType(Box<str>, Token),
 }
 
 impl TokenizerLocation {
@@ -611,6 +627,7 @@ macro_rules! exp_tok {
 /// return Some((temp,typ));
 /// ```
 macro_rules! tok_seq {
+
     ($self:expr; $t0:ident := $p0:pat $(, $t:ident := $p:pat)* $(,)?) => {
         let idx_start = $self.idx;
         let Some($t0 @ tok) = $self.peek() else {
@@ -736,11 +753,16 @@ impl Parser {
         let start = std::time::Instant::now();
         loop {
             let f = self.parse_function();
-            if self.peek().is_none() {
-                break;
-            }
             match f {
                 Ok(_) => {}
+                Err(
+                    e @ (ParseError::UnknownKeyWord(_)
+                    | ParseError::ExpectedBaseType(..)
+                    | ParseError::ExpectedFloatType(..)),
+                ) => {
+                    trace!("module/func: fatal {e:?}");
+                    return Err(e);
+                }
                 Err(_) => {
                     let d = self.parse_datadef();
                     if self.peek().is_none() {
@@ -751,6 +773,9 @@ impl Parser {
                         Err(e) => return Err(e),
                     }
                 }
+            }
+            if self.peek().is_none() {
+                break;
             }
         }
         let end = start.elapsed();
@@ -862,10 +887,37 @@ impl Parser {
         };
         exp_tok!(self, '{')?;
         let mut blocks = vec![];
-        while let Ok(block) = self.parse_block() {
-            blocks.push(block);
+        loop {
+            match self.parse_block() {
+                Ok(block) => {
+                    blocks.push(block);
+                }
+                Err(
+                    e @ (ParseError::UnknownKeyWord(_)
+                    | ParseError::ExpectedBaseType(..)
+                    | ParseError::ExpectedFloatType(_, _)),
+                ) => {
+                    trace!("func/body: fatal {e:?}");
+                    return Err(e);
+                }
+                Err(_) => break,
+            }
+            match exp_tok!(self, '}') {
+                Ok(_) => {
+                    trace!("func/body: ok done");
+                    break;
+                }
+                Err(e @ ParseError::UnexpectedEOF) => return Err(e),
+                Err(ParseError::UnexpectedToken(t)) if matches!(t.kind, TokenKind::At) => {
+                    trace!("func/body: ok block");
+                    continue;
+                }
+                Err(e) => {
+                    trace!("func/body: fatal {e:?}");
+                    return Err(e);
+                }
+            };
         }
-        (exp_tok!(self, '}'))?;
 
         let mut data = ILFunctionData {
             linkage,
@@ -885,11 +937,41 @@ impl Parser {
         let mut phis = Vec::new();
         let mut items = Vec::new();
 
-        while let Ok(phi) = self.parse_phi_assign() {
-            phis.push(phi);
+        loop {
+            match self.parse_phi_assign() {
+                Ok(phi) => {
+                    phis.push(phi);
+                }
+                Err(e) => {
+                    trace!("phi: nonfatal {e:?}");
+                    break;
+                }
+            }
         }
-        while let Ok(instr) = self.parse_block_item() {
-            items.push(instr);
+        loop {
+            match self.parse_block_item() {
+                Ok(instr) => {
+                    items.push(instr);
+                }
+                Err(
+                    e @ (ParseError::ExpectedBaseType(..)
+                    | ParseError::ExpectedFloatType(..)
+                    | ParseError::UnknownKeyWord(_)),
+                ) => {
+                    trace!("item: fatal {e:?}");
+                    return Err(e);
+                }
+                Err(ParseError::UnexpectedToken(t))
+                    if matches!(t.kind, TokenKind::Ret | TokenKind::Jmp | TokenKind::Jnz) =>
+                {
+                    trace!("item: ok term");
+                    break;
+                }
+                Err(e) => {
+                    trace!("item: {e:?}");
+                    break;
+                }
+            }
         }
 
         let terminator = match self.parse_terminator() {
@@ -898,7 +980,10 @@ impl Parser {
                 span: _,
                 kind: TokenKind::At,
             })) => il::ILTerminator::FallThrough,
-            Err(e) => return Err(e),
+            Err(e) => {
+                trace!("term: fatal {e:?}");
+                return Err(e);
+            }
         };
 
         Ok(il::ILBlockData {
@@ -936,7 +1021,8 @@ impl Parser {
         }
 
         loop {
-            if let Err(_e) = exp_tok!(self, ',') {
+            if let Err(e) = exp_tok!(self, ',') {
+                trace!("phi-op: nonfatal {e:?}");
                 break;
             }
             let label = self.parse_ilabel()?;
@@ -967,33 +1053,53 @@ impl Parser {
     fn parse_block_item(&mut self) -> Result<il::ILBlockItem, ParseError> {
         let start = self.idx;
 
-        if let Ok((temp, typ, address)) = self.parse_block_item_store() {
-            return Ok(il::ILBlockItem::Store {
-                as_type: typ,
-                value: temp,
-                address,
-            });
-        } else {
-            // trace!("not a store");
-            self.idx = start;
+        match self.parse_block_item_store() {
+            Ok((temp, typ, address)) => {
+                return Ok(il::ILBlockItem::Store {
+                    as_type: typ,
+                    value: temp,
+                    address,
+                });
+            }
+            Err(e) => {
+                trace!("item/store: nonfatal {e:?}");
+                self.idx = start;
+            }
         };
-        if let Ok(call) = self.parse_block_item_call() {
-            return Ok(il::ILBlockItem::Call(call));
-        } else {
-            // trace!("not a call");
-            self.idx = start;
+        match self.parse_block_item_call() {
+            Ok(call) => return Ok(il::ILBlockItem::Call(call)),
+            Err(e) => {
+                trace!("item/call: nonfatal {e:?}");
+                self.idx = start;
+            }
         };
 
-        if let Ok((temp, typ, instr)) = self.parse_block_item_assign() {
-            return Ok(il::ILBlockItem::AssignInstr(temp, typ, instr));
-        } else {
-            // trace!("not an assign");
-            self.idx = start;
+        match self.parse_block_item_assign() {
+            Ok((temp, typ, instr)) => return Ok(il::ILBlockItem::AssignInstr(temp, typ, instr)),
+            Err(
+                e @ (ParseError::UnknownKeyWord(_)
+                | ParseError::ExpectedBaseType(..)
+                | ParseError::ExpectedFloatType(..)),
+            ) => {
+                trace!("item/assign: fatal {e:?}");
+                return Err(e);
+            }
+            Err(e) => {
+                trace!("item/assign: nonfatal {e:?}");
+                self.idx = start;
+            }
         }
+
         let tok = self.peek_res();
         match tok {
-            Ok(t) => Err(ParseError::UnexpectedToken(t)),
-            Err(e) => Err(e),
+            Ok(t) => {
+                trace!("item: nonfatal residual token {:?}", t.kind);
+                Err(ParseError::UnexpectedToken(t))
+            }
+            Err(e) => {
+                trace!("item: nonfatal {e:?}");
+                Err(e)
+            }
         }
     }
 
@@ -1041,6 +1147,7 @@ impl Parser {
             }
         }
         tok_seq!(self;rst restore; TokenKind::ParenClose);
+        trace!("item/call: ok");
         Ok(il::ILCall {
             assignee: assigns_to,
             func,
@@ -1052,26 +1159,30 @@ impl Parser {
         &mut self,
     ) -> Result<(il::ILTemp, il::ILType, il::ILInstruction), ParseError> {
         let restore = self.idx;
-        // trace!("percent name");
-        let idx_start = restore;
         let tok = self.peek_res()?;
         let TokenKind::Percent = tok.kind else {
-            // trace!("exp percent got {tok}");
-            self.idx = idx_start;
+            self.idx = restore;
             return Err(ParseError::UnexpectedToken(tok));
         };
         self.idx += 1;
         let tok = self.peek_res()?;
         let TokenKind::Ident(temp) = tok.kind else {
-            self.idx = idx_start;
+            self.idx = restore;
             return Err(ParseError::UnexpectedToken(tok));
         };
+
         self.idx += 1;
-        let _ = idx_start;
-        // trace!("is");
+        let _ = restore;
         exp_tok!(self, '=')?;
         let typ = self.parse_basetype(restore)?;
-        let instr = self.parse_instr()?;
+        let instr = match self.parse_instr() {
+            Ok(it) => it,
+            Err(e) => {
+                trace!("item/assign/instr: fatal {e:?}");
+                return Err(e);
+            }
+        };
+        trace!("item/assign: ok");
         Ok((ILTemp::NonSSA(temp), typ, instr))
     }
     fn parse_block_item_store(
@@ -1092,11 +1203,13 @@ impl Parser {
         let val = self.parse_operand()?;
         exp_tok!(self, ',')?;
         let addr = self.parse_operand()?;
+        trace!("item/store: ok");
         Ok((val, typ, addr))
     }
 
     fn parse_terminator(&mut self) -> Result<il::ILTerminator, ParseError> {
         let restore = self.idx;
+        let g = DropGuard::new((), |_| trace!("term: ok"));
         let tok = self.peek_res()?;
         match tok.kind {
             TokenKind::Ret => {
@@ -1129,7 +1242,11 @@ impl Parser {
                 self.idx += 1;
                 Ok(il::ILTerminator::Halt)
             }
-            _ => Err(ParseError::UnexpectedToken(tok)),
+            other => {
+                DropGuard::dismiss(g);
+                trace!("term: fatal unexp tokenkind {other:?}");
+                Err(ParseError::UnexpectedToken(tok))
+            }
         }
     }
 
@@ -1197,7 +1314,7 @@ impl Parser {
                 let val = il::ILInstruction::Unop($p, a);
                 return Ok(val);
             }};
-            (cmp $t:expr, $p:path) => {{
+            (cmp $t:expr, $p:expr) => {{
                 let a = self.parse_operand()?;
                 exp_tok!(self, ',')?;
                 let b = self.parse_operand()?;
@@ -1210,40 +1327,15 @@ impl Parser {
                 return Ok(val);
             }};
         }
-        macro_rules! parse_typed_operator {
-            (cmp $self:expr, $instr:expr, $kind:literal base, $kindpat:path) => {
-                match $instr.as_ref() {
-                    concat!($kind, "w") => {
-                        parse_instr_operands!(cmp ILType::I32, $kindpat)
-                    },
-                    concat!($kind, "l") => {
-                        parse_instr_operands!(cmp ILType::I64, $kindpat)
-                   },
-                    concat!($kind, "s") => {
-                        parse_instr_operands!(cmp ILType::F32, $kindpat)
-                    },
-                    concat!($kind, "d") => {
-                        parse_instr_operands!(cmp ILType::F64, $kindpat)
-                    },
-                    _ => {}
-                }
 
-            };
-            (cmp $self:expr, $instr:expr, $kind:literal f, $kindpat:path) => {
-               match $instr.as_ref() {
-                    concat!($kind, "s") => {
-                        parse_instr_operands!(cmp ILType::F32, $kindpat)
-                    },
-                    concat!($kind, "d") => {
-                        parse_instr_operands!(cmp ILType::F64, $kindpat)
-                    },
-                    _ => {}
-                }
-
-            };
-        }
-
-        tok_seq!(self; rst self.idx;TokenKind::Ident(op));
+        let idx_start = self.idx;
+        let tok = self.peek_res()?;
+        let TokenKind::Ident(op) = tok.kind else {
+            self.idx = idx_start;
+            return Err(ParseError::UnexpectedToken(tok));
+        };
+        self.idx += 1;
+        let _ = idx_start;
         let instr = op.unintern();
         match instr.as_ref() {
             "copy" => {
@@ -1356,27 +1448,133 @@ impl Parser {
             }
             _ => {}
         };
-        parse_typed_operator!(cmp self, instr, "cult" base, CmpOp::Ult);
-        parse_typed_operator!(cmp self, instr, "cule" base, CmpOp::Ule);
-        parse_typed_operator!(cmp self, instr, "cslt" base, CmpOp::Slt);
-        parse_typed_operator!(cmp self, instr, "csle" base, CmpOp::Sle);
 
-        parse_typed_operator!(cmp self, instr, "cugt" base, CmpOp::Ugt);
-        parse_typed_operator!(cmp self, instr, "cuge" base, CmpOp::Uge);
-        parse_typed_operator!(cmp self, instr, "csgt" base, CmpOp::Sgt);
-        parse_typed_operator!(cmp self, instr, "csge" base, CmpOp::Sge);
+        if instr.as_ref().starts_with("cult") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ult);
+        } else if instr.as_ref().starts_with("cule") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ule);
+        } else if instr.as_ref().starts_with("cslt") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Slt);
+        } else if instr.as_ref().starts_with("csle") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Sle);
+        } else if instr.as_ref().starts_with("cugt") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ugt);
+        } else if instr.as_ref().starts_with("cuge") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Uge);
+        } else if instr.as_ref().starts_with("csgt") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Sgt);
+        } else if instr.as_ref().starts_with("csge") {
+            let typsuffix = &instr.as_ref()[4..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Sge);
+        } else if instr.as_ref().starts_with("ceq") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Eq);
+        } else if instr.as_ref().starts_with("cne") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ne);
+        } else if instr.as_ref().starts_with("cne") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_basetype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedBaseType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ne);
+        } else if instr.as_ref().starts_with("cgt") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Gt);
+        } else if instr.as_ref().starts_with("cge") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Ge);
+        } else if instr.as_ref().starts_with("clt") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Lt);
+        } else if instr.as_ref().starts_with("cle") {
+            let typsuffix = &instr.as_ref()[3..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Le);
+        } else if instr.as_ref().starts_with("co") {
+            let typsuffix = &instr.as_ref()[2..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::O);
+        } else if instr.as_ref().starts_with("cuo") {
+            let typsuffix = &instr.as_ref()[2..];
+            let typ = self
+                .parse_floatingtype_from_literal(typsuffix)
+                .ok_or(ParseError::ExpectedFloatType(Box::from(typsuffix), tok))?;
+            parse_instr_operands!(cmp typ, CmpOp::Uo);
+        }
 
-        parse_typed_operator!(cmp self, instr, "ceq" base, CmpOp::Eq);
-        parse_typed_operator!(cmp self, instr, "cne" base, CmpOp::Ne);
-
-        parse_typed_operator!(cmp self, instr, "cgt" f, CmpOp::Gt);
-        parse_typed_operator!(cmp self, instr, "cge" f, CmpOp::Ge);
-        parse_typed_operator!(cmp self, instr, "clt" f, CmpOp::Lt);
-        parse_typed_operator!(cmp self, instr, "cle" f, CmpOp::Le);
-
-        parse_typed_operator!(cmp self, instr, "co" f, CmpOp::O);
-        parse_typed_operator!(cmp self, instr, "cuo" f, CmpOp::Uo);
         Err(ParseError::UnknownKeyWord(instr))
+    }
+
+    fn parse_basetype_from_literal(&mut self, literal: &str) -> Option<ILType> {
+        let typ = match literal {
+            "w" => self.target.type_word(),
+            "l" => self.target.type_long(),
+            "I32" => ILType::I32,
+            "I64" => ILType::I64,
+            "F32" | "s" => ILType::F32,
+            "F64" | "d" => ILType::F64,
+            _ => return None,
+        };
+        Some(typ)
+    }
+    fn parse_floatingtype_from_literal(&self, literal: &str) -> Option<ILType> {
+        let typ = match literal {
+            "F32" | "s" => ILType::F32,
+            "F64" | "d" => ILType::F64,
+            _ => return None,
+        };
+        Some(typ)
     }
 
     fn parse_datadef_items(&mut self) -> Result<(ILDataLayout, Vec<ILDataItem>), ParseError> {
