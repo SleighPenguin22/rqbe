@@ -4,3 +4,6 @@ idset/
 *.s
 *.o
 *.out
+*.S
+*.c
+*.data
