@@ -101,7 +101,11 @@ fn thread_work(
 
     let mut module = match p.parse_module() {
         Ok(it) => it,
-        Err(err @ librqbe::parse::ParseError::UnexpectedToken(t)) => {
+        Err(
+            err @ (librqbe::parse::ParseError::UnexpectedToken(t)
+            | librqbe::parse::ParseError::ExpectedBaseType(_, t)
+            | librqbe::parse::ParseError::ExpectedFloatType(_, t)),
+        ) => {
             error!(
                 "parse error in {}:\n{}",
                 path.display(),
@@ -237,7 +241,14 @@ impl QBEDriverError {
 fn main_driver() -> Result<(), Box<dyn Error>> {
     let cli = Arc::new(Cli::parse());
 
-    simplelog::SimpleLogger::init(cli.logging_verbosity(), simplelog::Config::default())
+    colog::basic_builder()
+        .default_format()
+        .format_module_path(true)
+        .format_target(false)
+        .format_timestamp(None)
+        .format_level(true)
+        .filter(None, cli.logging_verbosity())
+        .try_init()
         .expect("logger already initialized");
     let target = Arc::new(CompilationTarget::host());
 
@@ -251,33 +262,46 @@ fn main_driver() -> Result<(), Box<dyn Error>> {
     }
     println!("launchgin rQBE for target triple {}", target.triple());
 
-    if cli.batch_parallel {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(cli.infiles.len());
-            for (id, path) in cli.infiles.iter().enumerate() {
+    match cli.batch_parallel {
+        true => {
+            let mut errcount = 0;
+            let total_jobs = cli.infiles.len();
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(cli.infiles.len());
+                for (id, path) in cli.infiles.iter().enumerate() {
+                    let thread_target = Arc::clone(&target);
+                    let thread_cli = Arc::clone(&cli);
+                    handles.push((
+                        id,
+                        path,
+                        s.spawn(move || {
+                            thread_work(id, thread_cli, path.to_path_buf(), thread_target)
+                        }),
+                    ));
+                }
+                for (id, path, handle) in handles {
+                    if let Err(e) = handle.join().unwrap() {
+                        errcount += 1;
+                        error!("error in batch job {id}: {}: {e}", path.display());
+                    }
+                }
+            });
+            if errcount > 0 {
+                error!("{errcount}/{total_jobs} failed!");
+            }
+            info!("completed {total_jobs} jobs");
+        }
+        false => {
+            for (i, path) in cli.infiles.iter().enumerate() {
                 let thread_target = Arc::clone(&target);
                 let thread_cli = Arc::clone(&cli);
-                handles.push((
-                    id,
-                    s.spawn(move || thread_work(id, thread_cli, path.to_path_buf(), thread_target)),
+                recast_boxdyn_err!(thread_work(
+                    i,
+                    thread_cli,
+                    path.to_path_buf(),
+                    thread_target
                 ));
             }
-            for (id, handle) in handles {
-                if let Err(e) = handle.join().unwrap() {
-                    error!("error in batch job {id}: {e}")
-                }
-            }
-        });
-    } else {
-        for (i, path) in cli.infiles.iter().enumerate() {
-            let thread_target = Arc::clone(&target);
-            let thread_cli = Arc::clone(&cli);
-            recast_boxdyn_err!(thread_work(
-                i,
-                thread_cli,
-                path.to_path_buf(),
-                thread_target
-            ));
         }
     }
 

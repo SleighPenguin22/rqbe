@@ -80,8 +80,12 @@ impl NormalizeReturns {
                 self.synthesized_temp(func_id),
             )),
         };
+        let entry_label = func.entry_block().label;
         func.blocks.push(block);
         il::ILFunctionData::sort_blocks_by_label(&mut func.blocks);
+        let entry_idx = ILFunctionData::find_block_idx(entry_label, &func.blocks)
+            .expect("entry block disappeared...");
+        func.entry_idx = entry_idx as u32;
     }
 
     fn convert_ret_to_assign_and_jmp(

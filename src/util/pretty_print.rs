@@ -214,7 +214,7 @@ impl DisplayModuleItem for ILTerminator {
         match self {
             ILTerminator::Halt => "hlt".to_string(),
             ILTerminator::Jmp(ilblock) => {
-                format!("jmp {}", ilblock.unintern())
+                format!("jmp @{}", ilblock.unintern())
             }
             ILTerminator::Jnz(ilvalue, ilblock, ilblock1) => {
                 let v = ilvalue.display_module_item(ctx);
@@ -283,6 +283,7 @@ impl DisplayModuleItem for ILInstruction {
 impl DisplayModuleItem for ILFunctionData {
     fn display_module_item(&self, ctx: &ILModuleContext) -> String {
         let name = self.name.unintern();
+        let entry = self.entry_idx;
         let mut param_buffer = vec![];
         for (typ, symb) in self
             .signature
@@ -296,7 +297,18 @@ impl DisplayModuleItem for ILFunctionData {
         }
         let params = param_buffer.join(", ");
         let returns = self.signature.returns.display_module_item(ctx);
-        let blocks = join_display_module_items("\n", &self.blocks, ctx);
+        let mut blocks = String::with_capacity(64);
+        blocks.push_str(&format!(
+            "{}",
+            self.blocks[entry as usize].display_module_item(ctx)
+        ));
+        for (i, b) in self.blocks.iter().enumerate() {
+            if i == entry as usize {
+                continue;
+            }
+            blocks.push_str(&format!("{}", b.display_module_item(ctx)));
+        }
+
         let linkage = self.linkage.display_module_item(ctx);
         format!("{linkage} function {returns} ${name} ({params}) {{\n{blocks}\n}}\n")
     }

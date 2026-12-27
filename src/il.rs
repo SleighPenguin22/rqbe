@@ -650,7 +650,7 @@ impl ILFunctionData {
     pub fn entry_block_mut(&mut self) -> &mut ILBlockData {
         &mut self.blocks[self.entry_idx as usize]
     }
-    fn find_block_idx(needle: StringKey, haystack: &[ILBlockData]) -> Option<usize> {
+    pub(crate) fn find_block_idx(needle: StringKey, haystack: &[ILBlockData]) -> Option<usize> {
         haystack
             .binary_search_by(|probe| probe.label.cmp(&needle))
             .ok()

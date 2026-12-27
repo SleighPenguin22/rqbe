@@ -69,6 +69,11 @@ impl<'a> ILType {
         let choices = [Self::I8, Self::I16, Self::I32, Self::I64];
         u.choose_iter(choices)
     }
+    /// Fuzz an arbitrary integer type `I8`, `I16`. `I32`, `I64`
+    fn arbitrary_temptype(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let choices = [Self::I32, Self::I64];
+        u.choose_iter(choices)
+    }
 }
 
 impl StringKey {
@@ -209,7 +214,7 @@ impl<'a> UnOp {
 impl<'a> ILBlockItem {
     fn arbitrary_assign(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let assignee = StringKey::arbitrary_new_alnum(u)?;
-        let iltype = ILType::arbitrary_inttype(u)?;
+        let iltype = ILType::arbitrary_temptype(u)?;
         let instr_lhs: ILOperand = ILOperand::arbitrary_nonglobal(u)?;
         let instr_rhs: ILOperand = ILOperand::arbitrary_nonglobal(u)?;
 
